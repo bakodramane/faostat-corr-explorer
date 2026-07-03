@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "faostat-corr-explorer"
+version = "0.1.0"
+description = "Cross-domain correlation explorer for FAOSTAT data."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "faostat>=2.0.1",
+    "pandas>=2.0",
+    "numpy>=1.26",
+    "duckdb>=1.0",
+    "pyarrow>=15.0",
+    "streamlit>=1.35",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+faostat-corr = "faostat_corr.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
