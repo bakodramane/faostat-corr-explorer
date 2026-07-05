@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -14,6 +14,17 @@ MANIFEST_PATH = DATA_DIR / "manifest.json"
 
 def raw_path(domain_code: str) -> Path:
     return RAW_DIR / f"{domain_code}.parquet"
+
+
+def list_cached_domains() -> list[str]:
+    """Domain codes with a cached raw parquet file, sorted. The heatmap
+    page's domain picker reads this instead of a live catalogue call, so it
+    works offline against whatever `build` has already cached (architecture.md
+    §9), the same way the Leaderboard's domain filter reads the correlation
+    store rather than the API."""
+    if not RAW_DIR.exists():
+        return []
+    return sorted(p.stem for p in RAW_DIR.glob("*.parquet"))
 
 
 def save_raw(domain_code: str, df: pd.DataFrame, source: str = "api") -> Path:
@@ -34,6 +45,16 @@ def load_raw(domain_code: str) -> pd.DataFrame:
             f"Run `python -m faostat_corr.cli build --domain {domain_code}` first."
         )
     return pd.read_parquet(path)
+
+
+def load_raw_multi(domain_codes: list[str]) -> pd.DataFrame:
+    """Concatenate multiple domains' cached raw data into one long frame.
+    variable_id already carries domain_code, so this is all a multi-domain
+    build needs before the wide matrix is built - build_wide_matrix and
+    build_variable_registry both already group by (Domain Code, Element
+    Code, Item Code), so they need no multi-domain-specific logic of their
+    own."""
+    return pd.concat([load_raw(domain_code) for domain_code in domain_codes], ignore_index=True)
 
 
 def area_registry_path(domain_code: str) -> Path:
@@ -59,10 +80,37 @@ def load_area_registry(domain_code: str) -> pd.DataFrame:
     return pd.read_parquet(path)
 
 
+def load_area_registry_multi(domain_codes: list[str]) -> pd.DataFrame:
+    """Merge multiple domains' area registries. Area codes are FAO/M49-wide,
+    not domain-specific, so the same area_code should carry the same
+    is_aggregate flag in every domain's registry; duplicates across domains
+    are dropped by area_code."""
+    registries = [load_area_registry(domain_code) for domain_code in domain_codes]
+    return pd.concat(registries, ignore_index=True).drop_duplicates(subset="area_code")
+
+
 def read_manifest() -> dict:
     if not MANIFEST_PATH.exists():
         return {}
     return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+
+
+def domain_manifest_entry(domain_code: str) -> dict | None:
+    """A domain's manifest entry (pulled_at, source, rows), or None if it
+    has never been successfully built. The single source both incremental
+    refresh and the app's offline/freshness display read, rather than each
+    tracking pull state on its own."""
+    return read_manifest().get(domain_code)
+
+
+def is_domain_stale(domain_code: str, max_age_hours: float) -> bool:
+    """True if a domain has never been pulled, or its last successful pull
+    is older than max_age_hours."""
+    entry = domain_manifest_entry(domain_code)
+    if entry is None:
+        return True
+    pulled_at = datetime.fromisoformat(entry["pulled_at"])
+    return datetime.now(timezone.utc) - pulled_at > timedelta(hours=max_age_hours)
 
 
 def _update_manifest(domain_code: str, *, source: str, rows: int) -> None:

@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from faostat_corr.app.plotting import (
+    cap_variables_for_heatmap,
+    heatmap_chart,
+    heatmap_dataframe,
+    recompute_r_n,
+    scatter_dataframe,
+)
+
+
+def test_recompute_r_n_matches_perfect_linear_relationship():
+    df = pd.DataFrame({"x": [1.0, 2.0, 3.0, 4.0], "y": [2.0, 4.0, 6.0, 8.0]})
+
+    r, n = recompute_r_n(df)
+
+    assert n == 4
+    assert abs(r - 1.0) < 1e-9
+
+
+def test_recompute_r_n_handles_fewer_than_two_points():
+    df = pd.DataFrame({"x": [1.0], "y": [2.0]})
+
+    r, n = recompute_r_n(df)
+
+    assert n == 1
+    assert np.isnan(r)
+
+
+def test_recompute_r_n_agrees_with_scatter_dataframe_dropping_missing_rows():
+    observation_keys = [("A", 2000), ("A", 2001), ("A", 2002), ("A", 2003)]
+    values_a = np.array([1.0, 2.0, np.nan, 4.0], dtype=np.float32)
+    values_b = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32)
+
+    scatter = scatter_dataframe(values_a, values_b, observation_keys)
+    r, n = recompute_r_n(scatter)
+
+    assert n == 3  # the row with a missing x value is dropped
+    assert abs(r - 1.0) < 1e-9
+
+
+def test_cap_variables_for_heatmap_returns_unchanged_when_within_cap():
+    variables = [("QCL", "5510", str(i)) for i in range(5)]
+    coverage = {v: i for i, v in enumerate(variables)}
+
+    capped = cap_variables_for_heatmap(variables, coverage, cap=10)
+
+    assert capped == variables
+
+
+def test_cap_variables_for_heatmap_bounds_and_keeps_best_covered():
+    # 100 variables, coverage strictly increasing with index - the cap must
+    # never be exceeded, and must keep the highest-coverage variables
+    # (the last `cap` of them here) rather than an arbitrary slice.
+    variables = [("QCL", "5510", str(i)) for i in range(100)]
+    coverage = {v: i for i, v in enumerate(variables)}
+
+    capped = cap_variables_for_heatmap(variables, coverage, cap=40)
+
+    assert len(capped) == 40
+    assert set(capped) == set(variables[60:])  # the 40 highest-coverage variables
+
+
+def test_heatmap_dataframe_excludes_diagonal_and_carries_r_and_n():
+    variables = [("QCL", "5510", "15"), ("QCL", "5312", "15")]
+    labels = {variables[0]: "Production - Wheat", variables[1]: "Area harvested - Wheat"}
+    r = np.array([[1.0, 0.6], [0.6, 1.0]], dtype=np.float32)
+    n = np.array([[120, 80], [80, 120]], dtype=np.int64)
+
+    df = heatmap_dataframe(r, n, variables, labels)
+
+    assert len(df) == 2  # off-diagonal cells only, self-pairs dropped
+    assert set(df["var_a"]) == set(variables)
+    row = df.iloc[0]
+    assert abs(row["r"] - 0.6) < 1e-6
+    assert row["n"] == 80
+    assert row["label_a"] in labels.values()
+
+
+def test_heatmap_chart_pins_colour_scale_to_full_correlation_range():
+    """Locks the heatmap legend to the full [-1, 1] range so a future change
+    can't silently reintroduce a truncated legend that hides the negative
+    half - a strong negative correlate is as predictive as a strong positive
+    one and must be as visible."""
+    variables = [("QCL", "5510", "15"), ("QCL", "5312", "15"), ("QCL", "5510", "56")]
+    labels = {v: f"label {v[1]}:{v[2]}" for v in variables}
+    # Deliberately all-positive r values: even with no negative data present,
+    # the scale domain must still span the full range, not shrink to fit.
+    r = np.array(
+        [[1.0, 0.6, 0.4], [0.6, 1.0, 0.2], [0.4, 0.2, 1.0]], dtype=np.float32
+    )
+    n = np.full((3, 3), 100, dtype=np.int64)
+    cell_df = heatmap_dataframe(r, n, variables, labels)
+
+    spec = heatmap_chart(cell_df).to_dict()
+    color_scale = spec["encoding"]["color"]["scale"]
+
+    assert color_scale["domain"] == [-1, 1]
+    assert color_scale["domainMid"] == 0
+    assert color_scale["scheme"] == "redblue"

@@ -8,6 +8,10 @@ dist/
 .pytest_cache/
 .streamlit/
 
+# Local Claude Code tooling state (preview launch config, run locks) - not
+# part of the application.
+.claude/
+
 .env
 
 data/

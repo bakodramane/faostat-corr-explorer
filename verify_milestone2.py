@@ -8,6 +8,11 @@ Run from the repository root with the virtual environment active:
 The script runs the automated checks first (unit tests, a full QCL build,
 and direct inspection of the resulting cache files), then prints a manual
 checklist for the parts that need a human eye on the Streamlit app.
+
+Includes a duplicate-row check on the raw cache. Item-level chunking
+originally double-counted rows fetched via FAOSTAT's ">"-suffixed "List"
+aggregator item codes, so this check stays in place permanently rather
+than as a one-off diagnostic.
 """
 
 import subprocess
@@ -38,7 +43,7 @@ def summarise_parquet(path, label):
 
 
 # 1. Unit tests
-run("Unit tests (expect 16 passed)", [sys.executable, "-m", "pytest", "-v"])
+run("Unit tests (expect 21 passed)", [sys.executable, "-m", "pytest", "-v"])
 
 # 2. Full domain build
 run(
@@ -64,6 +69,19 @@ for col, label in [
 if "Year" in raw_df.columns:
     print(f"Year range: {raw_df['Year'].min()} to {raw_df['Year'].max()}")
 
+# 3a. Duplicate-row check. A full-row duplicate here most likely means a
+# List aggregator item code slipped back into the fetch loop and
+# re-fetched a leaf item's rows under its own code.
+duplicate_count = raw_df.duplicated().sum()
+print(f"\nFull-row duplicates: {duplicate_count:,}")
+if duplicate_count > 0:
+    print(
+        "FAILED: duplicate rows found. Check that item-code filtering in "
+        "fetcher.py still excludes '>'-suffixed List aggregator codes."
+    )
+    sys.exit(1)
+print("OK: no duplicate rows")
+
 # 4. Locate and inspect the area registry
 registry_dir = DATA_DIR / "registry"
 area_files = (
@@ -87,11 +105,6 @@ else:
     )
 
 print("\nAutomated checks complete.")
-print(
-    "If any file or column name above did not match, adjust the relevant "
-    "line near the top of this script and rerun; the script reports what "
-    "it finds either way, so a mismatch shows up as a clear MISSING or NOTE line."
-)
 
 # 5. Manual checklist
 print(
@@ -118,9 +131,8 @@ Then confirm each of the following:
    disappear from the picker.
 
 Record the r and n values for two or three transforms on the same target
-variable. A reference point from earlier validation, for wheat production
-versus area harvested, was levels r=0.93, growth r=0.95, within r=0.53,
-and Spearman r=0.98; your own figures may differ slightly depending on
-the exact codes and cache pulled.
+variable, and note whether the values are consistent with the shape of
+the earlier small-sample validation, though your own figures will differ
+somewhat now that the full domain is loaded.
 """
 )

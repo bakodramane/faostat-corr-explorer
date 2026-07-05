@@ -1,0 +1,83 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+import numpy as np
+import pandas as pd
+
+from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, masked_pearson_cross
+from faostat_corr.transform.wide import VariableId
+
+# At block_size=256 against ~20,000 variables (a large single domain, per
+# architecture.md §4.1/§4.3), each block-vs-full intermediate array (n, the
+# four sum matrices, r) is block_size * n_vars * 4 bytes =~ 20 MB; the half
+# dozen held at once during one block's computation stay in the low hundreds
+# of MB. Per-block memory is roughly `block_size * n_vars * 4 bytes * 6`, so
+# scale block_size down for a wider multi-domain scope, or up if a narrower
+# scope leaves memory to spare.
+DEFAULT_BLOCK_SIZE = 256
+DEFAULT_TOP_K = 50
+
+
+def build_topk_blocks(
+    matrix: np.ndarray,
+    variables: list[VariableId],
+    top_k: int = DEFAULT_TOP_K,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+    min_overlap: int = DEFAULT_MIN_OVERLAP,
+) -> Iterator[pd.DataFrame]:
+    """Top-K correlates of every variable in `matrix`, processed in column
+    blocks so peak memory is bounded by block_size * n_vars rather than the
+    full n_vars^2 pairwise result (architecture.md §4.1). Each yielded
+    DataFrame (columns var_a, var_b, r, n) covers one block's source
+    variables; the caller should persist it immediately rather than
+    accumulate across blocks, so the full result is never held in memory at
+    once. Top-K is selected by |r| so strong negative correlates are kept
+    alongside strong positive ones; callers wanting a specific sign can
+    filter after the fact.
+
+    `matrix` must already be transformed and standardised (see
+    transform.standardize.standardize_columns) - this is the single-vector
+    (correlate_one_vs_all) and full-matrix (masked_pearson) fast paths'
+    shared assumption, extended here to a block-vs-full slice via
+    masked_pearson_cross, so all three paths agree on the same input.
+    """
+    n_vars = matrix.shape[1]
+    for start in range(0, n_vars, block_size):
+        end = min(start + block_size, n_vars)
+        block = matrix[:, start:end]
+        r_block, n_block = masked_pearson_cross(block, matrix, min_overlap=min_overlap)
+        yield _topk_for_block(r_block, n_block, variables, start, top_k)
+
+
+def _topk_for_block(
+    r_block: np.ndarray,
+    n_block: np.ndarray,
+    variables: list[VariableId],
+    block_start: int,
+    top_k: int,
+) -> pd.DataFrame:
+    rows = []
+    for local_i in range(r_block.shape[0]):
+        source_index = block_start + local_i
+        r_row = r_block[local_i].copy()
+        r_row[source_index] = np.nan  # exclude self-correlation
+
+        valid = np.flatnonzero(~np.isnan(r_row))
+        if valid.size == 0:
+            continue
+        ranked = valid[np.argsort(-np.abs(r_row[valid]))][:top_k]
+
+        rows.append(
+            pd.DataFrame(
+                {
+                    "var_a": [variables[source_index]] * len(ranked),
+                    "var_b": [variables[j] for j in ranked],
+                    "r": r_row[ranked],
+                    "n": n_block[local_i, ranked].astype(np.int64),
+                }
+            )
+        )
+    if not rows:
+        return pd.DataFrame(columns=["var_a", "var_b", "r", "n"])
+    return pd.concat(rows, ignore_index=True)

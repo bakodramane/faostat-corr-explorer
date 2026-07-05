@@ -16,6 +16,17 @@ logger = logging.getLogger(__name__)
 # long-running build never gets caught by a mid-request expiry.
 TOKEN_LIFETIME_SECONDS = 55 * 60
 
+# faostat.set_requests_args() *appends* f"{lang}/" to its module-level
+# __BASE_URL__ every time it's called, rather than setting it - confirmed
+# live: a second call in the same process (re-authenticating after a 401,
+# or a second AuthManager instance) produces ".../api/v1/en/en/", and every
+# request after that 404s. Captured here, immediately after import and
+# before any authenticate() call can mutate it, so authenticate() can reset
+# it back to this pristine value each time - keeping repeated
+# (re-)authentication idempotent instead of silently corrupting the base
+# URL for the rest of the process.
+_PRISTINE_BASE_URL = faostat.faostat.__BASE_URL__
+
 T = TypeVar("T")
 
 
@@ -56,6 +67,7 @@ class AuthManager:
             if age < TOKEN_LIFETIME_SECONDS:
                 return
         creds = self._credentials_from_env()
+        faostat.faostat.__BASE_URL__ = _PRISTINE_BASE_URL
         faostat.set_requests_args(**creds)
         self._authenticated_at = time.monotonic()
         logger.info("Authenticated with the FAOSTAT API.")

@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from faostat_corr.storage.cache import load_area_registry_multi, load_raw_multi
+from faostat_corr.transform.filters import exclude_aggregate_areas, filter_by_variable_coverage
+from faostat_corr.transform.transforms import apply_transform, rank_transform
+from faostat_corr.transform.wide import ObservationKey, VariableId, build_wide_matrix
+
+
+def rebuild_transformed_matrix(
+    domains: list[str],
+    *,
+    exclude_aggregates: bool,
+    min_variable_coverage: float,
+    transform: str,
+    method: str,
+) -> tuple[np.ndarray, list[VariableId], list[tuple[str, int]]]:
+    """Rebuild the transformed wide matrix under an exact build
+    configuration: the same load -> filter(aggregates) -> filter(coverage)
+    -> transform -> (rank if spearman) pipeline faostat_corr.cli.correlate
+    uses before standardising and running the blocked top-K builder.
+
+    Used by the leaderboard scatter to reproduce a stored row's exact
+    points from its own recorded provenance, rather than from whatever a
+    viewer's current widget state happens to be - a plain, testable
+    function rather than inline page code so its output can be checked
+    directly against a stored row's r/n.
+    """
+    raw = load_raw_multi(domains)
+    if exclude_aggregates:
+        raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
+    raw = filter_by_variable_coverage(raw, min_variable_coverage)
+    wide = build_wide_matrix(raw)
+    transformed = apply_transform(wide.values, wide.observation_keys, transform)
+    if method == "spearman":
+        transformed = rank_transform(transformed)
+    return transformed, wide.variables, wide.observation_keys
+
+
+def _pair_row_mask(
+    raw: pd.DataFrame, variable_a: VariableId, variable_b: VariableId
+) -> np.ndarray:
+    """Boolean mask selecting exactly the rows belonging to the two given
+    variables. Uses per-code equality on (Domain, Element, Item) rather than
+    three independent .isin() sets, which would wrongly also match
+    cross-combinations of the two variables' codes."""
+
+    def _matches(variable: VariableId) -> pd.Series:
+        domain_code, element_code, item_code = variable
+        return (
+            (raw["Domain Code"] == domain_code)
+            & (raw["Element Code"] == element_code)
+            & (raw["Item Code"] == item_code)
+        )
+
+    return (_matches(variable_a) | _matches(variable_b)).to_numpy()
+
+
+def rebuild_pair_series(
+    variable_a: VariableId,
+    variable_b: VariableId,
+    *,
+    exclude_aggregates: bool,
+    transform: str,
+    method: str,
+) -> tuple[np.ndarray, np.ndarray, list[ObservationKey]]:
+    """Rebuild just the two selected variables' transformed series - not the
+    whole domain's wide matrix - to plot a leaderboard pair's scatter.
+
+    This yields r and n identical to rebuild_transformed_matrix (proven in
+    tests/test_scatter_provenance.py) at a fraction of the cost, because:
+
+    - All six transforms are per-variable (architecture.md §3.1): levels,
+      log, growth, diff, within and rank each depend only on a single
+      variable's own series. `within`'s two-way residual
+      x_it - mean_i - mean_t + grand_mean uses only that variable's own
+      country- and year-means; growth/diff's previous-year lookup returns a
+      variable's own prior value or NaN, unaffected by which other variables
+      share the observation index. Extra rows a full-domain matrix would
+      carry (observation keys where only some third variable has data) are
+      NaN for both of these two columns and drop out of the pairwise-complete
+      scatter, so they can't change the result.
+    - Pearson r is invariant to the global per-column standardisation the
+      store applies (architecture.md §4.2), and a pair's r/n depend only on
+      the two columns' shared support.
+
+    min_variable_coverage is deliberately not reapplied: it is a
+    variable-selection filter, and any pair already in the correlation store
+    passed it at build time. It only ever drops whole variables, never alters
+    a surviving one's series, so omitting it here cannot change this pair's
+    values (asserted in the same test).
+
+    Raises ValueError (via list.index) if either variable is absent after
+    aggregate exclusion - e.g. a variable that only ever appears in
+    aggregate areas - which the leaderboard page already handles.
+    """
+    domains = sorted({variable_a[0], variable_b[0]})
+    raw = load_raw_multi(domains)
+    if exclude_aggregates:
+        raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
+
+    raw = raw.loc[_pair_row_mask(raw, variable_a, variable_b)]
+    wide = build_wide_matrix(raw)
+    transformed = apply_transform(wide.values, wide.observation_keys, transform)
+    if method == "spearman":
+        transformed = rank_transform(transformed)
+
+    index_a = wide.variables.index(variable_a)
+    index_b = wide.variables.index(variable_b)
+    return transformed[:, index_a], transformed[:, index_b], wide.observation_keys

@@ -1,19 +1,24 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import streamlit as st
 
+from faostat_corr.app.export import timestamped_filename, to_csv_bytes, to_excel_bytes
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, one_vs_all_ranked
-from faostat_corr.storage.cache import load_area_registry, load_raw
+from faostat_corr.storage.cache import domain_manifest_entry, load_area_registry, load_raw
 from faostat_corr.transform.filters import (
     DEFAULT_MIN_VARIABLE_COVERAGE,
     exclude_aggregate_areas,
     filter_by_variable_coverage,
 )
+from faostat_corr.transform.standardize import standardize_columns
 from faostat_corr.transform.transforms import TRANSFORMS, apply_transform, rank_transform
 from faostat_corr.transform.wide import build_wide_matrix
 
 DOMAIN = "QCL"
 METHODS = ("pearson", "spearman")
+STALE_WARNING_HOURS = 24.0
 
 st.set_page_config(page_title="FAOSTAT Correlation Explorer", layout="wide")
 st.title("FAOSTAT Correlation Explorer")
@@ -70,22 +75,49 @@ st.caption(
     f"({'aggregates excluded' if exclude_aggregates else 'aggregates included'})."
 )
 
+# Offline/staleness visibility (architecture.md §9): a user looking at a
+# cached build - possibly hours or days old, possibly fetched via bulk
+# fallback rather than the API - should be able to see that plainly rather
+# than assume the dashboard reflects a fresh, API-sourced pull.
+manifest_entry = domain_manifest_entry(DOMAIN)
+if manifest_entry is None:
+    st.warning(
+        f"No manifest entry found for {DOMAIN} - freshness unknown "
+        "(the cache may predate incremental-refresh tracking)."
+    )
+else:
+    pulled_at = datetime.fromisoformat(manifest_entry["pulled_at"])
+    age_hours = (datetime.now(timezone.utc) - pulled_at).total_seconds() / 3600
+    freshness_message = (
+        f"{DOMAIN} cache last refreshed **{pulled_at:%Y-%m-%d %H:%M UTC}** "
+        f"({age_hours:.1f}h ago) via **{manifest_entry['source']}**, "
+        f"{manifest_entry['rows']:,} rows."
+    )
+    if age_hours > STALE_WARNING_HOURS:
+        st.warning(
+            f"{freshness_message} This is older than {STALE_WARNING_HOURS:.0f}h - "
+            "run `faostat-corr refresh` to update it."
+        )
+    else:
+        st.caption(freshness_message)
+
+transformed = apply_transform(wide.values, wide.observation_keys, transform)
+if method == "spearman":
+    transformed = rank_transform(transformed)
+standardized, standardized_variables = standardize_columns(transformed, wide.variables)
+
 target = st.selectbox(
     "Target variable",
-    options=wide.variables,
+    options=standardized_variables,
     format_func=lambda v: wide.labels.get(v, str(v)),
 )
 
 if target is not None:
-    target_index = wide.variables.index(target)
-
-    transformed = apply_transform(wide.values, wide.observation_keys, transform)
-    if method == "spearman":
-        transformed = rank_transform(transformed)
+    target_index = standardized_variables.index(target)
 
     ranked = one_vs_all_ranked(
-        transformed,
-        wide.variables,
+        standardized,
+        standardized_variables,
         wide.labels,
         target_index,
         min_overlap=int(min_overlap),
@@ -98,4 +130,29 @@ if target is not None:
         ranked[["label", "r", "n"]],
         width="stretch",
         hide_index=True,
+    )
+
+    # Export the ranked list currently in view, self-describing with the
+    # page's active configuration attached to every row - this list has no
+    # stored per-row provenance of its own (it's computed live, not read
+    # from the correlation store), so the whole page's active settings are
+    # what make an exported copy reproducible later.
+    export_df = ranked[["label", "r", "n"]].copy()
+    export_df["target"] = wide.labels.get(target, str(target))
+    export_df["transform"] = transform
+    export_df["method"] = method
+    export_df["exclude_aggregates"] = exclude_aggregates
+    export_df["min_variable_coverage"] = min_variable_coverage
+    csv_col, xlsx_col = st.columns(2)
+    csv_col.download_button(
+        "Download CSV",
+        data=to_csv_bytes(export_df),
+        file_name=timestamped_filename("correlates_of_one", "csv"),
+        mime="text/csv",
+    )
+    xlsx_col.download_button(
+        "Download Excel",
+        data=to_excel_bytes(export_df),
+        file_name=timestamped_filename("correlates_of_one", "xlsx"),
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
