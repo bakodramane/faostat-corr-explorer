@@ -9,6 +9,7 @@ from faostat_corr.storage.correlation_store import (
     correlates_of,
     has_config,
     leaderboard,
+    list_configs,
     open_store,
     write_topk_block,
 )
@@ -137,6 +138,93 @@ def test_leaderboard_filters_by_domain_and_method(tmp_path):
 
     assert len(board) == 1
     assert board.iloc[0]["domain_b"] == "RL"
+
+
+def _collinear_block(n: int) -> pd.DataFrame:
+    """A perfectly collinear pair (r == 1.0 on any support), so only n
+    distinguishes one build from another - the exact shape of the milestone-3
+    cross-check failure, where 5320:995 vs 5320:979 read n=12629 from an
+    aggregates-included build and n=10581 from an aggregates-excluded one."""
+    return pd.DataFrame(
+        {
+            "var_a": [("QCL", "5320", "995")],
+            "var_b": [("QCL", "5320", "979")],
+            "r": [1.0],
+            "n": [n],
+        }
+    )
+
+
+def _store_with_two_configs(tmp_path) -> duckdb.DuckDBPyConnection:
+    """Same collinear pair written under two builds: aggregates included (more
+    (area, year) cells -> larger n) and excluded (fewer cells -> smaller n)."""
+    conn = open_store(tmp_path / "corr.duckdb")
+    write_topk_block(
+        conn,
+        _collinear_block(12629),
+        method="pearson",
+        transform="growth",
+        config_hash="aggincluded",
+        exclude_aggregates=False,
+        min_variable_coverage=0.0,
+    )
+    write_topk_block(
+        conn,
+        _collinear_block(10581),
+        method="pearson",
+        transform="growth",
+        config_hash="aggexcluded",
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+    )
+    return conn
+
+
+def test_leaderboard_without_config_filter_shows_pair_under_both_builds(tmp_path):
+    """Documents *why* the config filter is needed: unfiltered, a two-build
+    store lists the same pair once per build, with two different n a viewer
+    cannot disambiguate. This is the user-facing half of the milestone-3 bug."""
+    conn = _store_with_two_configs(tmp_path)
+    board = leaderboard(conn)
+    assert len(board) == 2
+    assert set(board["n"]) == {10581, 12629}
+
+
+def test_leaderboard_config_hash_returns_single_build(tmp_path):
+    conn = _store_with_two_configs(tmp_path)
+    assert list(leaderboard(conn, config_hash="aggexcluded")["n"]) == [10581]
+    assert list(leaderboard(conn, config_hash="aggincluded")["n"]) == [12629]
+
+
+def test_leaderboard_exclude_aggregates_returns_single_build(tmp_path):
+    conn = _store_with_two_configs(tmp_path)
+    assert list(leaderboard(conn, exclude_aggregates=True)["n"]) == [10581]
+    assert list(leaderboard(conn, exclude_aggregates=False)["n"]) == [12629]
+
+
+def test_correlates_of_config_hash_returns_single_build(tmp_path):
+    conn = _store_with_two_configs(tmp_path)
+    var = ("QCL", "5320", "995")
+    assert list(correlates_of(conn, var, config_hash="aggexcluded")["n"]) == [10581]
+    assert list(correlates_of(conn, var, config_hash="aggincluded")["n"]) == [12629]
+
+
+def test_correlates_of_exclude_aggregates_returns_single_build(tmp_path):
+    conn = _store_with_two_configs(tmp_path)
+    var = ("QCL", "5320", "995")
+    assert list(correlates_of(conn, var, exclude_aggregates=True)["n"]) == [10581]
+    assert list(correlates_of(conn, var, exclude_aggregates=False)["n"]) == [12629]
+
+
+def test_list_configs_reports_each_build_once(tmp_path):
+    conn = _store_with_two_configs(tmp_path)
+    configs = list_configs(conn)
+    assert set(configs["config_hash"]) == {"aggincluded", "aggexcluded"}
+    assert dict(zip(configs["config_hash"], configs["exclude_aggregates"])) == {
+        "aggincluded": False,
+        "aggexcluded": True,
+    }
+    assert (configs["rows"] == 1).all()
 
 
 def test_has_config_and_clear_config_round_trip(tmp_path):

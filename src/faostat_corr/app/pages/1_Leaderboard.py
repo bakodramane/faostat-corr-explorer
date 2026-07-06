@@ -8,9 +8,8 @@ from faostat_corr.app.plotting import recompute_r_n, scatter_dataframe
 from faostat_corr.app.rebuild import rebuild_pair_series
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP
 from faostat_corr.storage.cache import load_raw_multi
-from faostat_corr.storage.correlation_store import leaderboard, open_store
+from faostat_corr.storage.correlation_store import leaderboard, list_configs, open_store
 from faostat_corr.storage.registry import build_variable_registry
-from faostat_corr.transform.transforms import TRANSFORMS
 
 ANY = "(any)"
 R_TOLERANCE = 1e-3
@@ -44,14 +43,18 @@ def _known_domains() -> list[str]:
 
 
 @st.cache_data(show_spinner="Querying the correlation store...")
-def _query_leaderboard(domain_a, domain_b, method, transform, min_overlap, sort_by, limit):
+def _list_configs() -> pd.DataFrame:
+    return list_configs(_store())
+
+
+@st.cache_data(show_spinner="Querying the correlation store...")
+def _query_leaderboard(domain_a, domain_b, config_hash, min_overlap, sort_by, limit):
     conn = _store()
     return leaderboard(
         conn,
         domain_a=domain_a,
         domain_b=domain_b,
-        method=method,
-        transform=transform,
+        config_hash=config_hash,
         min_overlap=min_overlap,
         sort_by=sort_by,
         limit=limit,
@@ -110,11 +113,42 @@ if not domains:
     )
     st.stop()
 
+configs = _list_configs()
+if configs.empty:
+    st.info(
+        "The correlation store is empty. Run "
+        "`python -m faostat_corr.cli correlate --domain QCL` to populate it."
+    )
+    st.stop()
+
+
+def _config_label(row: pd.Series) -> str:
+    aggregates = "aggregates excluded" if row["exclude_aggregates"] else "aggregates included"
+    return (
+        f"{row['transform']} / {row['method']} / {aggregates} / "
+        f"cov>={row['min_variable_coverage']:g}  "
+        f"({row['config_hash'][:8]}, {int(row['rows']):,} rows)"
+    )
+
+
 st.sidebar.header("Filters")
+# A store can hold several builds at once (architecture.md §6.4). Pinning the
+# board to one config_hash is what stops the same pair appearing twice with
+# different n - one row per build - which a viewer could not otherwise tell
+# apart. transform/method/aggregates are all fixed by the chosen config, so
+# they are shown as part of its label rather than offered as separate filters
+# that could contradict it.
+config_labels = [_config_label(row) for _, row in configs.iterrows()]
+config_choice = st.sidebar.selectbox(
+    "Configuration (one build of the store)",
+    range(len(configs)),
+    format_func=lambda i: config_labels[i],
+)
+active_config = configs.iloc[config_choice]
+config_hash = active_config["config_hash"]
+
 domain_a = st.sidebar.selectbox("Source domain", [ANY, *domains])
 domain_b = st.sidebar.selectbox("Target domain", [ANY, *domains])
-transform_filter = st.sidebar.selectbox("Transform", [ANY, *TRANSFORMS])
-method_filter = st.sidebar.selectbox("Method", [ANY, "pearson", "spearman"])
 min_overlap = st.sidebar.number_input(
     "Minimum shared observations (min_overlap)",
     min_value=0,
@@ -134,8 +168,7 @@ def _none_if_any(value: str) -> str | None:
 board = _query_leaderboard(
     _none_if_any(domain_a),
     _none_if_any(domain_b),
-    _none_if_any(method_filter),
-    _none_if_any(transform_filter),
+    config_hash,
     int(min_overlap),
     sort_by,
     int(limit),
@@ -152,7 +185,11 @@ board["label_b"] = [
     _label_lookup(d).get(v, v) for d, v in zip(board["domain_b"], board["var_b"])
 ]
 
-st.caption(f"{len(board):,} correlate pairs.")
+st.caption(
+    f"{len(board):,} correlate pairs from configuration **{_config_label(active_config)}** - "
+    "every row below belongs to this single build, so no pair appears twice under "
+    "different settings."
+)
 st.caption(
     "New to these numbers? See \"Understanding the correlations\" in the README "
     "for how to read a coefficient (transform, n, and the limits of pooled correlation)."

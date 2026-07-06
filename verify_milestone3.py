@@ -37,7 +37,7 @@ def run(step, cmd):
 
 
 # 1. Unit tests
-run("Unit tests (expect 37 passed)", [sys.executable, "-m", "pytest", "-v"])
+run("Unit tests (expect 103 passed)", [sys.executable, "-m", "pytest", "-v"])
 
 # 2. Cached QCL raw data must already exist (Milestone 2's build).
 raw_qcl = DATA_DIR / "raw" / "QCL.parquet"
@@ -95,30 +95,71 @@ print(f"n range: {store['n'].min():,} to {store['n'].max():,}")
 # 5. Cross-check correlate_one_vs_all against a stored leaderboard row for
 # the same variable pair, transform, and method.
 sys.path.insert(0, str(REPO_ROOT / "src"))
-from faostat_corr.storage.cache import load_area_registry, load_raw  # noqa: E402
-from faostat_corr.transform.filters import exclude_aggregate_areas  # noqa: E402
+from faostat_corr.app.rebuild import rebuild_transformed_matrix  # noqa: E402
+from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, correlate_one_vs_all  # noqa: E402
+from faostat_corr.engine.topk import DEFAULT_TOP_K  # noqa: E402
+from faostat_corr.storage.correlation_store import compute_config_hash  # noqa: E402
+from faostat_corr.transform.filters import DEFAULT_MIN_VARIABLE_COVERAGE  # noqa: E402
 from faostat_corr.transform.standardize import standardize_columns  # noqa: E402
-from faostat_corr.transform.transforms import apply_transform  # noqa: E402
-from faostat_corr.transform.wide import build_wide_matrix  # noqa: E402
-from faostat_corr.engine.correlate import correlate_one_vs_all  # noqa: E402
 
-qcl_only = store[(store["domain_a"] == "QCL") & (store["domain_b"] == "QCL")]
+# Scope the cross-check to exactly the configuration this script just built
+# (step 3: correlate --domain QCL --transform growth --method pearson, every
+# other setting at its CLI default). A store can hold several builds at once -
+# e.g. an aggregates-included one from a separate run - and sampling the
+# global max-|r| row across all of them was the original bug: it could pick an
+# aggregates-included row (whose n counts aggregate cells) and then recompute
+# with aggregates hardcoded-excluded, so the two paths correlated the same
+# pair over different (area, year) support and disagreed on n while agreeing
+# on r.
+built_config_hash = compute_config_hash(
+    domains=["QCL"],
+    transform="growth",
+    method="pearson",
+    min_overlap=DEFAULT_MIN_OVERLAP,
+    min_variable_coverage=DEFAULT_MIN_VARIABLE_COVERAGE,
+    exclude_aggregates=True,
+    top_k=DEFAULT_TOP_K,
+)
+this_build = store[store["config_hash"] == built_config_hash]
+qcl_only = this_build[
+    (this_build["domain_a"] == "QCL") & (this_build["domain_b"] == "QCL")
+]
+if qcl_only.empty:
+    print(f"FAILED: no QCL<->QCL rows found for the built config {built_config_hash}.")
+    sys.exit(1)
 sample = qcl_only.sort_values("r", key=abs, ascending=False).iloc[0]
 
-raw = load_raw("QCL")
-raw = exclude_aggregate_areas(raw, load_area_registry("QCL"))
-wide = build_wide_matrix(raw)
-transformed = apply_transform(wide.values, wide.observation_keys, "growth")
-standardized, variables = standardize_columns(transformed, wide.variables)
+# Recompute one-vs-all under the sampled row's OWN recorded provenance -
+# transform, method, and exclude_aggregates read from the row itself - not a
+# fixed set, so the two paths always correlate the pair over the same
+# (area, year) support. rebuild_transformed_matrix is the same
+# load -> filter -> transform -> (rank if spearman) helper the app scatter and
+# `faostat-corr correlate` share, so this checks the store against the very
+# pipeline that populated it.
+sample_transform = sample["transform"]
+sample_method = sample["method"]
+sample_exclude_aggregates = bool(sample["exclude_aggregates"])
+sample_min_variable_coverage = float(sample["min_variable_coverage"])
+
+transformed, variables, _ = rebuild_transformed_matrix(
+    ["QCL"],
+    exclude_aggregates=sample_exclude_aggregates,
+    min_variable_coverage=sample_min_variable_coverage,
+    transform=sample_transform,
+    method=sample_method,
+)
+standardized, variables = standardize_columns(transformed, variables)
 
 element_a, item_a = sample["var_a"].split(":")
 element_b, item_b = sample["var_b"].split(":")
 index_a = variables.index(("QCL", element_a, item_a))
 index_b = variables.index(("QCL", element_b, item_b))
-r_ova, n_ova = correlate_one_vs_all(standardized, index_a, min_overlap=30)
+r_ova, n_ova = correlate_one_vs_all(standardized, index_a, min_overlap=DEFAULT_MIN_OVERLAP)
 
 print(
-    f"\nCross-check pair {sample['var_a']} vs {sample['var_b']}: "
+    f"\nCross-check pair {sample['var_a']} vs {sample['var_b']} "
+    f"(config {built_config_hash}: transform={sample_transform}, "
+    f"method={sample_method}, exclude_aggregates={sample_exclude_aggregates}): "
     f"stored r={sample['r']:.6f}, n={sample['n']}; "
     f"one-vs-all r={r_ova[index_b]:.6f}, n={int(n_ova[index_b])}"
 )

@@ -148,17 +148,46 @@ def write_topk_block(
     )
 
 
+def list_configs(conn: duckdb.DuckDBPyConnection) -> pd.DataFrame:
+    """The distinct build configurations present in the store, one row each,
+    with the provenance a caller needs to pick one coherent configuration to
+    query against (architecture.md §6.4). A single store can hold several
+    builds at once - e.g. an aggregates-included and an aggregates-excluded
+    build of the same domain, which otherwise share transform and method - so
+    both the app's config picker and any cross-check driven off the store read
+    the real set of configurations from here rather than assuming one."""
+    return conn.execute(
+        f"""
+        SELECT config_hash, transform, method, exclude_aggregates,
+               min_variable_coverage, COUNT(*) AS rows
+        FROM {TABLE_NAME}
+        GROUP BY config_hash, transform, method, exclude_aggregates,
+                 min_variable_coverage
+        ORDER BY rows DESC, config_hash
+        """
+    ).fetchdf()
+
+
 def correlates_of(
     conn: duckdb.DuckDBPyConnection,
     variable_id: VariableId,
     *,
     method: str | None = None,
     transform: str | None = None,
+    exclude_aggregates: bool | None = None,
+    config_hash: str | None = None,
     min_overlap: int = 0,
     sort_by: str = "abs_r",
     limit: int | None = None,
 ) -> pd.DataFrame:
-    """Stored correlates of one variable, filtered and sorted by r (or |r|)."""
+    """Stored correlates of one variable, filtered and sorted by r (or |r|).
+
+    exclude_aggregates and config_hash narrow the result to a single coherent
+    build: without them, a store holding two configs (e.g. the same pair built
+    with aggregates included and excluded) would return the same var_b twice
+    with different n, which a caller cannot disambiguate. config_hash pins the
+    whole configuration (scope, thresholds, top_k); exclude_aggregates is the
+    coarser of the two, kept for callers that only care about that axis."""
     domain = variable_id[0]
     clauses = ["domain_a = ?", "var_a = ?", "n >= ?"]
     params: list = [domain, _variable_str(variable_id), min_overlap]
@@ -168,6 +197,12 @@ def correlates_of(
     if transform is not None:
         clauses.append("transform = ?")
         params.append(transform)
+    if exclude_aggregates is not None:
+        clauses.append("exclude_aggregates = ?")
+        params.append(exclude_aggregates)
+    if config_hash is not None:
+        clauses.append("config_hash = ?")
+        params.append(config_hash)
 
     sql = (
         f"SELECT * FROM {TABLE_NAME} WHERE {' AND '.join(clauses)} "
@@ -186,13 +221,21 @@ def leaderboard(
     domain_b: str | None = None,
     method: str | None = None,
     transform: str | None = None,
+    exclude_aggregates: bool | None = None,
+    config_hash: str | None = None,
     min_overlap: int = 0,
     sort_by: str = "abs_r",
     limit: int = 100,
 ) -> pd.DataFrame:
     """Global leaderboard of stored correlate pairs, filtered by domain,
-    transform, method, and min_overlap, sorted by r or |r|
-    (architecture.md §8)."""
+    transform, method, exclude_aggregates/config_hash, and min_overlap,
+    sorted by r or |r| (architecture.md §8).
+
+    exclude_aggregates and config_hash keep the board within a single build:
+    a store holding more than one configuration would otherwise list the same
+    pair twice with different n (once per config), which a viewer cannot tell
+    apart. config_hash pins the whole configuration; exclude_aggregates is the
+    coarser axis, for callers filtering only on that."""
     clauses = ["n >= ?"]
     params: list = [min_overlap]
     for column, value in (
@@ -200,6 +243,8 @@ def leaderboard(
         ("domain_b", domain_b),
         ("method", method),
         ("transform", transform),
+        ("exclude_aggregates", exclude_aggregates),
+        ("config_hash", config_hash),
     ):
         if value is not None:
             clauses.append(f"{column} = ?")

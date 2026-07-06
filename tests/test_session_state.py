@@ -108,11 +108,15 @@ def _seed_cache_and_store(monkeypatch, tmp_path):
 
 
 def test_no_session_state_collision_between_home_and_leaderboard_widgets(monkeypatch, tmp_path):
-    """Confirms empirically (not assumed) that Home.py and
-    1_Leaderboard.py's same-labelled sidebar widgets (Transform, Method,
-    min_overlap) do not share Streamlit session state across page
-    navigation - each page's un-keyed widgets reset to that page's own
-    default rather than inheriting a value set on the other page."""
+    """Confirms empirically (not assumed) that Home.py and 1_Leaderboard.py's
+    same-labelled sidebar widgets do not share Streamlit session state across
+    page navigation - each page's un-keyed widgets reset to that page's own
+    default rather than inheriting a value set on the other page.
+
+    The Leaderboard no longer exposes Transform/Method selectors (the chosen
+    configuration fixes both), so the min_overlap number_input is the shared-
+    label widget the collision guard now turns on; Home's own Transform
+    resetting after navigation is checked alongside it."""
     _seed_cache_and_store(monkeypatch, tmp_path)
 
     at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
@@ -123,10 +127,6 @@ def test_no_session_state_collision_between_home_and_leaderboard_widgets(monkeyp
     home_transform.select("log").run()
     assert home_transform.value == "log"
 
-    home_method = next(sb for sb in at.sidebar.selectbox if sb.label == "Method")
-    home_method.select("spearman").run()
-    assert home_method.value == "spearman"
-
     home_overlap = next(ni for ni in at.sidebar.number_input if "overlap" in ni.label.lower())
     home_overlap.set_value(12).run()
     assert home_overlap.value == 12
@@ -135,16 +135,11 @@ def test_no_session_state_collision_between_home_and_leaderboard_widgets(monkeyp
     at.run(timeout=30)
     assert not at.exception
 
-    lb_transform = next(sb for sb in at.sidebar.selectbox if sb.label == "Transform")
-    lb_method = next(sb for sb in at.sidebar.selectbox if sb.label == "Method")
     lb_overlap = next(ni for ni in at.sidebar.number_input if "overlap" in ni.label.lower())
 
-    # Leaderboard's own defaults - not Home's "log"/"spearman"/12.
-    assert lb_transform.value == "(any)"
-    assert lb_method.value == "(any)"
+    # Leaderboard's own default - not Home's 12.
     assert lb_overlap.value == 30
 
-    lb_transform.select("diff").run()
     lb_overlap.set_value(7).run()
 
     at.switch_page("Home.py")
@@ -154,7 +149,7 @@ def test_no_session_state_collision_between_home_and_leaderboard_widgets(monkeyp
     home_transform_again = next(sb for sb in at.sidebar.selectbox if sb.label == "Transform")
     home_overlap_again = next(ni for ni in at.sidebar.number_input if "overlap" in ni.label.lower())
 
-    # Home's own default again - not "log" from earlier, and not
-    # Leaderboard's "diff"/7.
+    # Home's own defaults again - not "log"/12 from earlier, and not
+    # Leaderboard's 7.
     assert home_transform_again.value == "growth"
     assert home_overlap_again.value == 30
