@@ -131,6 +131,10 @@ if target is not None:
         width="stretch",
         hide_index=True,
     )
+    st.caption(
+        "New to these numbers? See \"Understanding the correlations\" in the README "
+        "for how to read a coefficient (transform, n, and the limits of pooled correlation)."
+    )
 
     # Export the ranked list currently in view, self-describing with the
     # page's active configuration attached to every row - this list has no

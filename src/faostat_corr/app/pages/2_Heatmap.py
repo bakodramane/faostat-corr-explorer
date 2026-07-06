@@ -168,6 +168,11 @@ cell_df = heatmap_dataframe(r, n, capped_variables, labels_lookup)
 st.altair_chart(heatmap_chart(cell_df), use_container_width=True)
 
 st.caption(
+    "New to these numbers? See \"Understanding the correlations\" in the README "
+    "for how to read a coefficient (transform, n, and the limits of pooled correlation)."
+)
+
+st.caption(
     "Hover a cell for its exact r and n (a strong r on a thin n is as misleading "
     "here as on the Leaderboard), or use the sortable table below - each "
     "unordered pair appears once."

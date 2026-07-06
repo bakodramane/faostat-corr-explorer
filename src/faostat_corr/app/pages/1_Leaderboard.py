@@ -153,6 +153,10 @@ board["label_b"] = [
 ]
 
 st.caption(f"{len(board):,} correlate pairs.")
+st.caption(
+    "New to these numbers? See \"Understanding the correlations\" in the README "
+    "for how to read a coefficient (transform, n, and the limits of pooled correlation)."
+)
 
 display_columns = ["label_a", "domain_a", "label_b", "domain_b", "r", "n", "transform", "method"]
 
