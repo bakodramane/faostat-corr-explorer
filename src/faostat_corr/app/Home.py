@@ -241,8 +241,16 @@ if target is not None:
         standardized_variables,
         labels_lookup,
         target_index,
+        observation_keys,
         min_overlap=int(min_overlap),
     )
+    # Whole numbers read better than "2000.0" in both the table and any
+    # exported copy; pandas' nullable Int64 keeps a missing value (a
+    # candidate that shares no year with the target - not possible once it
+    # has passed min_overlap, but kept NaN-safe regardless) as <NA> rather
+    # than forcing the column back to float.
+    ranked["year_min"] = ranked["year_min"].astype("Int64")
+    ranked["year_max"] = ranked["year_max"].astype("Int64")
 
     # Relationships by definition (review item A4): classified here against
     # the live one-vs-all ranking, since this page computes it directly
@@ -254,16 +262,29 @@ if target is not None:
     if hide_mechanical:
         ranked = ranked[ranked["relationship"] == "none"].reset_index(drop=True)
 
+    display_columns = [
+        "label", "r", "n", "n_areas", "n_years", "year_min", "year_max",
+        "ci_lower", "ci_upper", "bh_significant", "relationship",
+    ]
+
     st.subheader(
         f"Correlates of: {labels_lookup.get(target, str(target))} "
         f"({transform} / {method})"
     )
     event = st.dataframe(
-        ranked[["label", "r", "n", "relationship"]],
+        ranked[display_columns],
         width="stretch",
         hide_index=True,
         on_select="rerun",
         selection_mode="single-row",
+    )
+    st.caption(
+        "n_areas/n_years are the distinct countries/years behind a pair's overlap - "
+        "a more conservative signal than n alone, since FAOSTAT cells are clustered "
+        "by country. ci_lower/ci_upper (95%, Fisher z-transform, using n_areas) and "
+        "bh_significant (Benjamini-Hochberg at 5% false discovery rate across this "
+        "list) are screening aids across many simultaneous candidates, not "
+        "confirmatory results - both are blank where n_areas is 3 or fewer."
     )
     st.caption(
         "New to these numbers? See \"Understanding the correlations\" in the README "
@@ -275,7 +296,7 @@ if target is not None:
     # stored per-row provenance of its own (it's computed live, not read
     # from the correlation store), so the whole page's active settings are
     # what make an exported copy reproducible later.
-    export_df = ranked[["label", "r", "n", "relationship"]].copy()
+    export_df = ranked[[*display_columns, "p_value"]].copy()
     export_df["target"] = labels_lookup.get(target, str(target))
     export_df["transform"] = transform
     export_df["method"] = method

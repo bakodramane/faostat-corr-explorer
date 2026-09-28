@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import numpy as np
 
-from faostat_corr.engine.correlate import correlate_one_vs_all, masked_pearson
+from faostat_corr.engine.correlate import (
+    correlate_one_vs_all,
+    count_distinct_groups_in_overlap,
+    masked_pearson,
+    one_vs_all_ranked,
+    overlap_year_range,
+)
 
 
 def _reference_pairwise(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -104,3 +110,96 @@ def test_correlate_one_vs_all_matches_full_matrix():
 
     np.testing.assert_allclose(r_vec, r_full[2, :], atol=1e-4)
     np.testing.assert_array_equal(n_vec, n_full[2, :])
+
+
+# --- overlap diagnostics (review item A5) -----------------------------------
+
+# target (column 0) present everywhere; candidate (column 1) present only at
+# rows 0 (A,2000), 1 (A,2001), 3 (B,2000), 5 (C,2005) - missing at 2 (A,2002)
+# and 4 (B,2001). Since the target is present everywhere, the pairwise-
+# complete overlap with the candidate is exactly the candidate's own support.
+_OBSERVATION_KEYS = [("A", 2000), ("A", 2001), ("A", 2002), ("B", 2000), ("B", 2001), ("C", 2005)]
+_TARGET_COLUMN = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float32)
+_CANDIDATE_COLUMN = np.array([10.0, 20.0, np.nan, 40.0, np.nan, 60.0], dtype=np.float32)
+
+
+def test_count_distinct_groups_in_overlap_counts_areas_and_years():
+    matrix = np.stack([_TARGET_COLUMN, _CANDIDATE_COLUMN], axis=1)
+    areas = [k[0] for k in _OBSERVATION_KEYS]
+    years = [k[1] for k in _OBSERVATION_KEYS]
+
+    n_areas = count_distinct_groups_in_overlap(matrix, target_index=0, groups=areas)
+    n_years = count_distinct_groups_in_overlap(matrix, target_index=0, groups=years)
+
+    # Candidate column: n_areas = {A, B, C} = 3; n_years = {2000, 2001, 2005} = 3.
+    assert n_areas[1] == 3
+    assert n_years[1] == 3
+    # Target column, against itself: present at all 6 rows, all 3 areas, all
+    # 4 distinct years.
+    assert n_areas[0] == 3
+    assert n_years[0] == 4
+
+
+def test_count_distinct_groups_in_overlap_is_zero_for_no_overlap():
+    matrix = np.array([[1.0, np.nan], [np.nan, 2.0]], dtype=np.float32)
+    areas = ["A", "B"]
+
+    n_areas = count_distinct_groups_in_overlap(matrix, target_index=0, groups=areas)
+
+    assert n_areas[1] == 0
+
+
+def test_overlap_year_range_matches_hand_computation():
+    matrix = np.stack([_TARGET_COLUMN, _CANDIDATE_COLUMN], axis=1)
+    years = [k[1] for k in _OBSERVATION_KEYS]
+
+    year_min, year_max = overlap_year_range(matrix, target_index=0, years=years)
+
+    assert year_min[1] == 2000
+    assert year_max[1] == 2005
+
+
+def test_overlap_year_range_is_nan_when_no_overlap():
+    matrix = np.array([[1.0, np.nan], [np.nan, 2.0]], dtype=np.float32)
+    years = [2000, 2001]
+
+    year_min, year_max = overlap_year_range(matrix, target_index=0, years=years)
+
+    assert np.isnan(year_min[1])
+    assert np.isnan(year_max[1])
+
+
+def test_one_vs_all_ranked_includes_overlap_and_significance_columns():
+    rng = np.random.default_rng(11)
+    n_obs = 200
+    matrix = rng.normal(size=(n_obs, 4)).astype(np.float32)
+    # Make column 1 genuinely correlated with the target (column 0), so at
+    # least one candidate has a real, non-degenerate r for the CI/p-value
+    # columns to be meaningfully non-NaN.
+    matrix[:, 1] = 0.7 * matrix[:, 0] + rng.normal(scale=0.5, size=n_obs).astype(np.float32)
+    areas = [f"A{i % 20}" for i in range(n_obs)]
+    years = [2000 + (i % 15) for i in range(n_obs)]
+    observation_keys = list(zip(areas, years))
+    variables = [0, 1, 2, 3]
+    labels = {v: f"var{v}" for v in variables}
+
+    ranked = one_vs_all_ranked(
+        matrix, variables, labels, target_index=0, observation_keys=observation_keys, min_overlap=1
+    )
+
+    expected_columns = {
+        "variable_id", "label", "r", "n", "n_areas", "n_years", "year_min",
+        "year_max", "ci_lower", "ci_upper", "p_value", "bh_significant",
+    }
+    assert expected_columns.issubset(ranked.columns)
+    assert 0 not in ranked["variable_id"].to_numpy()  # target's own row dropped
+    assert (ranked["n_areas"] <= 20).all()
+    assert (ranked["n_years"] <= 15).all()
+
+    # Column 1 (the genuinely correlated one) should have a defined CI and
+    # be flagged significant - a real, non-degenerate case, not a vacuous
+    # NaN check.
+    row = ranked[ranked["variable_id"] == 1].iloc[0]
+    assert not np.isnan(row["ci_lower"]) and not np.isnan(row["ci_upper"])
+    assert row["ci_lower"] < row["r"] < row["ci_upper"]
+    assert bool(row["bh_significant"]) is True

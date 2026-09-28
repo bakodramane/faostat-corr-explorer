@@ -3,6 +3,12 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from faostat_corr.engine.significance import (
+    benjamini_hochberg_flags,
+    fisher_z_interval,
+    fisher_z_p_value,
+)
+
 DEFAULT_MIN_OVERLAP = 30
 
 
@@ -97,23 +103,114 @@ def correlate_one_vs_all(
     return r[0], n[0]
 
 
+def _pairwise_overlap_mask(matrix: np.ndarray, target_index: int) -> np.ndarray:
+    """(observations, variables) boolean mask, True wherever the target
+    column and that column are both present - the same pairwise-complete
+    overlap correlate_one_vs_all itself correlates over, exposed here for
+    the group-diagnostic functions below (review item A5)."""
+    target_mask = ~np.isnan(matrix[:, target_index])
+    matrix_mask = ~np.isnan(matrix)
+    return target_mask[:, None] & matrix_mask
+
+
+def _group_indicator_matrix(groups: list) -> np.ndarray:
+    """(n_unique_groups, n_observations) one-hot indicator, via pd.factorize
+    rather than a per-row Python loop - groups is typically ~13,000 long
+    (architecture.md §4.3), so this stays a couple of vectorised calls
+    rather than a Python-level loop of that length."""
+    codes, uniques = pd.factorize(np.asarray(groups), sort=True)
+    indicator = np.zeros((len(uniques), len(groups)), dtype=np.float32)
+    indicator[codes, np.arange(len(groups))] = 1.0
+    return indicator
+
+
+def count_distinct_groups_in_overlap(
+    matrix: np.ndarray, target_index: int, groups: list
+) -> np.ndarray:
+    """For every column, the number of distinct `groups` values (areas or
+    years, typically) present in its pairwise-complete overlap with the
+    target column (review item A5): a pooled `n` overstates how much
+    independent information a coefficient rests on, since FAOSTAT cells are
+    clustered by country (a variable's 60 years for one country are 60
+    cells, not 60 independent draws about its relationship with another) -
+    this is the conservative per-country count used as n_eff elsewhere in
+    this module.
+
+    Computed as an indicator-matrix product (architecture.md §4.2's own
+    masked-matrix-algebra style): with P the (observations, variables)
+    overlap mask and G the (n_groups, observations) group indicator,
+    G @ P gives (n_groups, variables) per-group overlap counts, and the
+    number of nonzero entries in each column is the distinct-group count.
+    """
+    overlap = _pairwise_overlap_mask(matrix, target_index).astype(np.float32)
+    indicator = _group_indicator_matrix(groups)
+    per_group_counts = indicator @ overlap
+    return np.count_nonzero(per_group_counts > 0, axis=0)
+
+
+def overlap_year_range(
+    matrix: np.ndarray, target_index: int, years: list[int]
+) -> tuple[np.ndarray, np.ndarray]:
+    """For every column, the earliest and latest year present in its
+    pairwise-complete overlap with the target column (review item A5). NaN
+    for a column with no overlap with the target at all."""
+    overlap = _pairwise_overlap_mask(matrix, target_index)
+    years_arr = np.asarray(years, dtype=np.float64)[:, None]
+
+    year_min = np.where(overlap, years_arr, np.inf).min(axis=0)
+    year_max = np.where(overlap, years_arr, -np.inf).max(axis=0)
+
+    has_overlap = overlap.any(axis=0)
+    return np.where(has_overlap, year_min, np.nan), np.where(has_overlap, year_max, np.nan)
+
+
 def one_vs_all_ranked(
     matrix: np.ndarray,
     variables: list,
     labels: dict,
     target_index: int,
+    observation_keys: list[tuple[str, int]],
     min_overlap: int = DEFAULT_MIN_OVERLAP,
 ) -> pd.DataFrame:
-    """Ranked correlates of one variable, for direct display in the explorer."""
+    """Ranked correlates of one variable, for direct display in the explorer.
+
+    Alongside r and n, every candidate also carries the overlap diagnostics
+    and uncertainty screen from review item A5: n_areas/n_years (the
+    pairwise-complete overlap's distinct country/year counts), year_min/
+    year_max, a 95% confidence interval for r (Fisher z-transform, using
+    n_areas as the conservative effective sample size n_eff - shown by a
+    caller only where n_eff > 3, per fisher_z_interval), and a
+    Benjamini-Hochberg significance flag at 5% FDR computed across exactly
+    the candidates this returns (after the target's own row and any
+    below-min_overlap NaN row are dropped) - a screening aid across many
+    simultaneous comparisons, not a confirmatory result (README "Caveats").
+    """
     r, n = correlate_one_vs_all(matrix, target_index, min_overlap=min_overlap)
+    areas = [key[0] for key in observation_keys]
+    years = [key[1] for key in observation_keys]
+    n_areas = count_distinct_groups_in_overlap(matrix, target_index, areas)
+    n_years = count_distinct_groups_in_overlap(matrix, target_index, years)
+    year_min, year_max = overlap_year_range(matrix, target_index, years)
+    n_eff = n_areas.astype(np.float64)
+    ci_lower, ci_upper = fisher_z_interval(r.astype(np.float64), n_eff)
+    p_value = fisher_z_p_value(r.astype(np.float64), n_eff)
+
     df = pd.DataFrame(
         {
             "variable_id": variables,
             "label": [labels.get(v, str(v)) for v in variables],
             "r": r,
             "n": n.astype(int),
+            "n_areas": n_areas,
+            "n_years": n_years,
+            "year_min": year_min,
+            "year_max": year_max,
+            "ci_lower": ci_lower,
+            "ci_upper": ci_upper,
+            "p_value": p_value,
         }
     )
     df = df.drop(index=target_index)
-    df = df.dropna(subset=["r"]).sort_values("r", key=abs, ascending=False)
-    return df.reset_index(drop=True)
+    df = df.dropna(subset=["r"]).sort_values("r", key=abs, ascending=False).reset_index(drop=True)
+    df["bh_significant"] = benjamini_hochberg_flags(df["p_value"].to_numpy())
+    return df
