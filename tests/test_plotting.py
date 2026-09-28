@@ -5,6 +5,7 @@ import pandas as pd
 
 from faostat_corr.app.plotting import (
     cap_variables_for_heatmap,
+    country_correlation_histogram,
     exact_spearman,
     heatmap_chart,
     heatmap_dataframe,
@@ -259,3 +260,12 @@ def test_residual_highlighted_scatter_is_a_single_layer_when_nothing_flagged():
     spec = chart.to_dict()
 
     assert "layer" not in spec
+
+
+def test_country_correlation_histogram_bins_the_r_values():
+    per_country_r = np.array([0.1, 0.5, 0.9, -0.3])
+    chart = country_correlation_histogram(per_country_r).to_dict()
+
+    assert chart["encoding"]["x"]["field"] == "r"
+    assert chart["encoding"]["x"]["bin"]["maxbins"] == 20
+    assert chart["encoding"]["y"]["aggregate"] == "count"

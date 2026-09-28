@@ -319,6 +319,31 @@ def test_home_page_gap_coverage_columns_wired_end_to_end(monkeypatch, tmp_path):
     assert maize_row["gap_fill_share"] == 0.0
 
 
+def test_home_page_per_country_spread_columns_wired_end_to_end(monkeypatch, tmp_path):
+    """review item A6, integration check: engine/country_spread.py's own
+    unit tests cover the maths; this confirms Home.py's merge-by-variable_id
+    actually lands sensible numbers when driven through the real page -
+    in particular the empty-candidates-under-scope merge-dtype bug caught
+    while wiring this in (test_home_page_year_scope_narrows_observations
+    exercises that path directly)."""
+    _seed_qcl_only(monkeypatch, tmp_path)
+
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+
+    _select_target_containing(at, "Production - Wheat")
+
+    ranked = at.dataframe[0].value
+    assert {"median_r", "iqr_r", "same_sign_share", "n_countries"}.issubset(ranked.columns)
+    # _qcl_raw's 5 areas x 16 years comfortably clears MIN_COUNTRY_YEARS=8
+    # even after logdiff loses a year, so every top-50 (i.e. every, here)
+    # candidate should have a real per-country breakdown, not NaN.
+    assert (ranked["n_countries"] > 0).all()
+    assert ranked["median_r"].between(-1.0, 1.0).all()
+    assert ranked["same_sign_share"].between(0.0, 1.0).all()
+
+
 def test_home_page_backtest_section_renders_results_for_selected_candidate(monkeypatch, tmp_path):
     """review item B3, integration check: engine/backtest.py's own unit
     tests (tests/test_backtest.py) cover the maths; this confirms the

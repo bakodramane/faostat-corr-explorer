@@ -15,6 +15,7 @@ from faostat_corr.app.export import (
     to_excel_bytes,
 )
 from faostat_corr.app.plotting import (
+    country_correlation_histogram,
     exact_spearman,
     indexed_time_series,
     recompute_r_n,
@@ -26,6 +27,13 @@ from faostat_corr.engine.backtest import DEFAULT_SEED as BACKTEST_SEED
 from faostat_corr.engine.backtest import HOLDOUT_SCHEMES as BACKTEST_HOLDOUT_SCHEMES
 from faostat_corr.engine.backtest import run_backtest
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, one_vs_all_ranked
+from faostat_corr.engine.country_spread import (
+    MIN_COUNTRY_YEARS,
+    TOP_N_CANDIDATES,
+    country_spread_table,
+    per_country_correlations,
+    summarize_country_spread,
+)
 from faostat_corr.engine.coverage import gap_coverage
 from faostat_corr.engine.relationships import build_relationship_lookup, classify_pair
 from faostat_corr.engine.residuals import compute_residuals
@@ -390,11 +398,37 @@ if target is not None:
     if hide_mechanical:
         ranked = ranked[ranked["relationship"] == "none"].reset_index(drop=True)
 
+    # Per-country correlation spread (review item A6): only for the top
+    # TOP_N_CANDIDATES candidates currently in view - computing this
+    # per-country breakdown for every candidate would cost far more than
+    # the ranking itself for a screening aid most of them will never be
+    # looked at closely. NaN beyond that (still shown, sortable, just not
+    # computed for the long tail).
+    top_candidates = ranked.head(TOP_N_CANDIDATES)
+    top_candidate_indices = [standardized_variables.index(v) for v in top_candidates["variable_id"]]
+    pooled_r_lookup = dict(zip(top_candidate_indices, top_candidates["r"]))
+    spread_table = country_spread_table(
+        standardized, target_index, top_candidate_indices, observation_keys, pooled_r_lookup,
+    )
+    # dtype=object explicitly: an empty spread_table (e.g. no candidates
+    # cleared min_overlap under the active scope) would otherwise infer
+    # float64 for this column from an empty list, and fail the merge below
+    # against ranked["variable_id"]'s object (tuple) dtype.
+    spread_table["variable_id"] = pd.Series(
+        [standardized_variables[i] for i in spread_table["candidate_index"]], dtype=object
+    )
+    ranked = ranked.merge(
+        spread_table[["variable_id", "median_r", "iqr_r", "same_sign_share", "n_countries"]],
+        on="variable_id",
+        how="left",
+    )
+
     display_columns = [
         "label", "r", "n", "n_areas", "n_years", "year_min", "year_max",
         "ci_lower", "ci_upper", "bh_significant", "target_missing_n",
         "gap_fill_n", "gap_fill_share", "gap_fill_recent_share",
         "imputation_score", "relationship",
+        "median_r", "iqr_r", "same_sign_share", "n_countries",
     ]
 
     st.subheader(
@@ -484,6 +518,15 @@ if target is not None:
         "gap_fill_recent_share": "The same share over the cache's most recent 5 years.",
         "imputation_score": "|r| x gap_fill_share - a heuristic ranking aid, not a validated score.",
         "relationship": "Whether this pair is related by definition (identity/same_item/derived_domain/none).",
+        "median_r / iqr_r": (
+            f"Median/interquartile range of this pair's own per-country r "
+            f"(countries with >= {MIN_COUNTRY_YEARS} shared years); blank beyond the top "
+            f"{TOP_N_CANDIDATES} candidates, not computed for the rest."
+        ),
+        "same_sign_share / n_countries": (
+            "Share of qualifying countries whose own r shares the pooled r's sign, "
+            "and how many countries qualified."
+        ),
     }
     about = build_about_sheet(config, column_notes)
 
@@ -672,6 +715,28 @@ if target is not None:
             data=to_csv_bytes(flagged),
             file_name=timestamped_filename(f"data_review_{pair_slug}", "csv"),
             mime="text/csv",
+        )
+
+    # Per-country correlation spread for this specific pair (review item
+    # A6): a small distribution alongside the pooled r/n above, showing how
+    # consistent the relationship is across individual countries.
+    candidate_per_country_r = per_country_correlations(values_a, values_b, pair_keys)
+    if len(candidate_per_country_r) > 0:
+        spread_summary = summarize_country_spread(candidate_per_country_r, detail_r)
+        st.caption(
+            f"Per-country correlation (countries with >= {MIN_COUNTRY_YEARS} shared "
+            f"years): median r = {spread_summary['median_r']:.3f}, "
+            f"IQR = {spread_summary['iqr_r']:.3f}, "
+            f"{spread_summary['same_sign_share']:.0%} of "
+            f"{spread_summary['n_countries']} countries share the pooled r's sign."
+        )
+        st.altair_chart(
+            country_correlation_histogram(candidate_per_country_r), use_container_width=True
+        )
+    else:
+        st.caption(
+            f"No country has at least {MIN_COUNTRY_YEARS} shared years with this pair, "
+            "so a per-country breakdown can't be shown."
         )
 
     areas_with_both = sorted(

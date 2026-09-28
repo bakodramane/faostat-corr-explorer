@@ -156,6 +156,22 @@ def residual_highlighted_scatter(scatter: pd.DataFrame, flagged: pd.DataFrame) -
     return base + highlight
 
 
+def country_correlation_histogram(per_country_r: np.ndarray) -> alt.Chart:
+    """A small histogram of one pair's per-country correlations (review
+    item A6, `engine.country_spread.per_country_correlations`'s own
+    output) - the detail-panel counterpart to the median/IQR/same-sign
+    columns shown in the ranked table, for a quick visual read of how
+    spread out (or not) the relationship is across countries."""
+    return (
+        alt.Chart(pd.DataFrame({"r": per_country_r}))
+        .mark_bar()
+        .encode(
+            x=alt.X("r:Q", bin=alt.Bin(maxbins=20), title="Per-country r"),
+            y=alt.Y("count()", title="Countries"),
+        )
+    )
+
+
 def cap_variables_for_heatmap(
     variables: list[VariableId],
     coverage: dict[VariableId, int],
