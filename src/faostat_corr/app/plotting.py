@@ -46,12 +46,45 @@ def recompute_r_n(scatter: pd.DataFrame) -> tuple[float, int]:
     points. Used to verify that a stored leaderboard r/n actually matches
     the points about to be shown, rather than trusting the stored value
     blindly - a pure pandas computation, independent of the engine's masked
-    matrix algebra, so it can't share a bug with what it's checking."""
+    matrix algebra, so it can't share a bug with what it's checking.
+
+    Note: `Series.corr` defaults to Pearson without needing SciPy, but its
+    `method="spearman"` option imports `scipy.stats.spearmanr` internally
+    and raises ModuleNotFoundError without it (confirmed against this
+    project's dependencies, which do not include SciPy) - exact_spearman
+    below computes Spearman by ranking first and calling plain (Pearson)
+    .corr() on the ranks instead, for exactly this reason.
+    """
     n = len(scatter)
     if n < 2:
         return float("nan"), n
     r = scatter["x"].corr(scatter["y"])
     return float(r), n
+
+
+def exact_spearman(scatter: pd.DataFrame) -> float:
+    """Exact Spearman correlation on a scatter_dataframe's plotted points -
+    each column ranked *only* over this pair's own shared overlap - as a
+    check against the fast approximation the top-K build and one-vs-all
+    ranking both use at scale (review item C): they rank each variable's
+    whole column once (transform.transforms.rank_transform) before slicing
+    to whichever pair is being read, so a variable's rank at a given row
+    reflects its position among *all* of its own observations, not just
+    those it shares with this specific partner. The two agree closely when
+    a pair's overlap is close to each variable's full extent, and can
+    diverge when the overlap is a small, skewed slice of either one -
+    exactly the gap this makes visible for a selected pair.
+
+    Ranked with pandas' own `.rank()` (average ranks for ties, matching
+    rank_transform) and correlated with plain (Pearson) `.corr()`, rather
+    than `Series.corr(method="spearman")`, which imports SciPy internally -
+    see recompute_r_n's docstring.
+    """
+    if len(scatter) < 2:
+        return float("nan")
+    ranked_x = scatter["x"].rank(method="average")
+    ranked_y = scatter["y"].rank(method="average")
+    return float(ranked_x.corr(ranked_y))
 
 
 def cap_variables_for_heatmap(

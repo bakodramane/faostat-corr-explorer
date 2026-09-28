@@ -250,7 +250,14 @@ def _nonadditive_wheat_raw(extra_rows: list | None = None) -> pd.DataFrame:
 
 
 def _full_path_pair_rn(
-    variable_a, variable_b, *, exclude_aggregates, min_variable_coverage, transform, method
+    variable_a,
+    variable_b,
+    *,
+    exclude_aggregates,
+    min_variable_coverage,
+    transform,
+    method,
+    winsorize=0.0,
 ):
     transformed, variables, keys = rebuild_transformed_matrix(
         [variable_a[0]],
@@ -258,6 +265,7 @@ def _full_path_pair_rn(
         min_variable_coverage=min_variable_coverage,
         transform=transform,
         method=method,
+        winsorize=winsorize,
     )
     scatter = scatter_dataframe(
         transformed[:, variables.index(variable_a)],
@@ -267,13 +275,14 @@ def _full_path_pair_rn(
     return recompute_r_n(scatter)
 
 
-def _pair_path_rn(variable_a, variable_b, *, exclude_aggregates, transform, method):
+def _pair_path_rn(variable_a, variable_b, *, exclude_aggregates, transform, method, winsorize=0.0):
     values_a, values_b, keys = rebuild_pair_series(
         variable_a,
         variable_b,
         exclude_aggregates=exclude_aggregates,
         transform=transform,
         method=method,
+        winsorize=winsorize,
     )
     scatter = scatter_dataframe(values_a, values_b, keys)
     return recompute_r_n(scatter)
@@ -308,6 +317,40 @@ def test_pair_series_matches_full_matrix_path(
 
     # n must match exactly, and the non-additive data must yield a genuine
     # finite r (so this isn't a vacuous NaN == NaN comparison).
+    assert pair_n == full_n
+    assert pair_n > 0
+    assert not math.isnan(full_r)
+    assert pair_r == pytest.approx(full_r, abs=1e-5)
+
+
+def test_pair_series_matches_full_matrix_path_with_logdiff_and_winsorize(monkeypatch, tmp_path):
+    """Review item A2's two additions (the logdiff transform and
+    winsorisation) both flow through the same per-variable pipeline as every
+    other transform, so this pins them down together in the one combination
+    the Leaderboard scatter would actually reproduce from a stored row."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _nonadditive_wheat_raw(extra_rows=_maize_rows_at_unshared_area())
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    full_r, full_n = _full_path_pair_rn(
+        WHEAT_PRODUCTION,
+        WHEAT_AREA_HARVESTED,
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="logdiff",
+        method="pearson",
+        winsorize=0.01,
+    )
+    pair_r, pair_n = _pair_path_rn(
+        WHEAT_PRODUCTION,
+        WHEAT_AREA_HARVESTED,
+        exclude_aggregates=True,
+        transform="logdiff",
+        method="pearson",
+        winsorize=0.01,
+    )
+
     assert pair_n == full_n
     assert pair_n > 0
     assert not math.isnan(full_r)

@@ -5,11 +5,13 @@ import pandas as pd
 
 from faostat_corr.app.plotting import (
     cap_variables_for_heatmap,
+    exact_spearman,
     heatmap_chart,
     heatmap_dataframe,
     recompute_r_n,
     scatter_dataframe,
 )
+from faostat_corr.transform.transforms import rank_transform
 
 
 def test_recompute_r_n_matches_perfect_linear_relationship():
@@ -40,6 +42,74 @@ def test_recompute_r_n_agrees_with_scatter_dataframe_dropping_missing_rows():
 
     assert n == 3  # the row with a missing x value is dropped
     assert abs(r - 1.0) < 1e-9
+
+
+# --- exact_spearman (review item C) -----------------------------------
+
+
+def test_exact_spearman_matches_perfect_monotonic_relationship():
+    df = pd.DataFrame({"x": [1.0, 2.0, 3.0, 4.0], "y": [10.0, 100.0, 1000.0, 10000.0]})
+
+    r = exact_spearman(df)
+
+    assert abs(r - 1.0) < 1e-9
+
+
+def test_exact_spearman_averages_tied_ranks():
+    # x has a tie (two 2.0s); Spearman ties are broken by average rank
+    # (matching transform.transforms.rank_transform's own tie handling),
+    # not an arbitrary ordering.
+    df = pd.DataFrame({"x": [1.0, 2.0, 2.0, 3.0], "y": [1.0, 2.0, 3.0, 4.0]})
+
+    r = exact_spearman(df)
+
+    expected = pd.Series([1.0, 2.5, 2.5, 4.0]).corr(pd.Series([1.0, 2.0, 3.0, 4.0]))
+    assert abs(r - expected) < 1e-9
+
+
+def test_exact_spearman_handles_fewer_than_two_points():
+    df = pd.DataFrame({"x": [1.0], "y": [2.0]})
+
+    assert np.isnan(exact_spearman(df))
+
+
+def test_exact_spearman_diverges_from_whole_column_rank_approximation_on_a_skewed_overlap():
+    """The fast approximation the top-K build and one-vs-all ranking both use
+    (rank_transform.rank_transform, ranking a whole column before slicing to
+    a pair's overlap) and exact_spearman (ranking only within the overlap)
+    agree when the overlap is close to each variable's full extent, but can
+    diverge when it's a small, irregular subset - the whole point of
+    offering both. This locks in a concrete, reproducible case where they
+    do, rather than only asserting they *can* differ in the abstract."""
+    rng = np.random.default_rng(2)
+    n_a = 30
+    a = rng.normal(size=n_a).astype(np.float32)
+    b = np.full(n_a, np.nan, dtype=np.float32)
+
+    # B is present only at an irregular, non-contiguous subset of A's index
+    # positions - not simply A's highest or lowest block, which (per a
+    # ranking's own order-preservation) would leave the two approaches
+    # agreeing regardless.
+    shared_idx = [1, 3, 4, 8, 9, 14, 15, 16, 22, 27]
+    b_vals = rng.normal(size=len(shared_idx)).astype(np.float32)
+    for position, idx in enumerate(shared_idx):
+        b[idx] = b_vals[position]
+
+    observation_keys = [("X", 2000 + i) for i in range(n_a)]
+    matrix = np.stack([a, b], axis=1)
+
+    ranked = rank_transform(matrix)
+    approx_scatter = scatter_dataframe(ranked[:, 0], ranked[:, 1], observation_keys)
+    approx_r, approx_n = recompute_r_n(approx_scatter)
+
+    raw_scatter = scatter_dataframe(a, b, observation_keys)
+    exact_r = exact_spearman(raw_scatter)
+
+    assert approx_n == len(shared_idx)
+    # Both are genuine, finite correlations - this isn't a vacuous NaN
+    # comparison - and they measurably disagree.
+    assert not np.isnan(approx_r) and not np.isnan(exact_r)
+    assert abs(approx_r - exact_r) > 0.01
 
 
 def test_cap_variables_for_heatmap_returns_unchanged_when_within_cap():

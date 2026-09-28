@@ -24,10 +24,19 @@ def standardize_columns(
     float32 in the n*Sxy - Sx*Sy form well before the final ratio is taken.
     Pearson r is invariant to a per-column positive affine transform, so
     standardising first leaves pairwise-complete results unchanged while
-    keeping every intermediate sum close to order one - this removes the
-    overflow (and the catastrophic cancellation that comes with it) without
-    a blanket float64 upcast, which would double memory across the O(n_vars^2)
-    result the blocked top-K builder produces.
+    keeping every column's *global* sums close to order one - this removes
+    the overflow outright, on its own, with no float64 needed for that part.
+
+    It narrows but does not eliminate the catastrophic cancellation in that
+    same n*Sxy - Sx*Sy form: a specific pair's pairwise-complete *subset* can
+    still sit far from the columns' global means this function fixes (an
+    outlier-heavy transform, or just an uneven subset), and with n in the
+    thousands (architecture.md §4.3) that is enough to lose the signal in
+    float32 even though nothing overflows. engine.correlate.masked_pearson_cross
+    accumulates its six products in float64 for exactly this remaining case
+    (review item C) - a second, narrower fix layered on top of this one,
+    rather than a blanket float64 upcast of the whole O(n_vars^2) result,
+    which this function's own float32 output still avoids doubling.
 
     Zero-variance columns (including all-missing ones, whose std is NaN) have
     undefined correlation. They are dropped here and logged, rather than

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import json
+
 import pandas as pd
 import streamlit as st
 
 from faostat_corr.app.export import timestamped_filename, to_csv_bytes, to_excel_bytes
-from faostat_corr.app.plotting import recompute_r_n, scatter_dataframe
+from faostat_corr.app.plotting import exact_spearman, recompute_r_n, scatter_dataframe
 from faostat_corr.app.rebuild import rebuild_pair_series
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP
-from faostat_corr.storage.cache import load_raw_multi
+from faostat_corr.storage.cache import domain_manifest_entry, load_raw_multi
 from faostat_corr.storage.correlation_store import leaderboard, list_configs, open_store
 from faostat_corr.storage.registry import build_variable_registry
 
@@ -48,7 +50,9 @@ def _list_configs() -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner="Querying the correlation store...")
-def _query_leaderboard(domain_a, domain_b, config_hash, min_overlap, sort_by, limit):
+def _query_leaderboard(
+    domain_a, domain_b, config_hash, min_overlap, sort_by, limit, hide_mechanical
+):
     conn = _store()
     return leaderboard(
         conn,
@@ -58,6 +62,7 @@ def _query_leaderboard(domain_a, domain_b, config_hash, min_overlap, sort_by, li
         min_overlap=min_overlap,
         sort_by=sort_by,
         limit=limit,
+        hide_mechanical=hide_mechanical,
     )
 
 
@@ -83,6 +88,7 @@ def _pair_series(
     exclude_aggregates: bool,
     transform: str,
     method: str,
+    winsorize: float,
 ):
     """Cached wrapper: rebuilds *only the two selected variables'* columns
     under the row's own stored build configuration (the row-provenance
@@ -102,6 +108,7 @@ def _pair_series(
         exclude_aggregates=exclude_aggregates,
         transform=transform,
         method=method,
+        winsorize=winsorize,
     )
 
 
@@ -124,10 +131,43 @@ if configs.empty:
 
 def _config_label(row: pd.Series) -> str:
     aggregates = "aggregates excluded" if row["exclude_aggregates"] else "aggregates included"
+    # winsorize predates provenance tracking on some stores (pre-v0.2.0
+    # builds), so it may be NaN here - shown as "nan" rather than hidden,
+    # since that itself signals the row can't be replayed exactly (see the
+    # scatter's own NaN guard below).
+    winsorize = row.get("winsorize")
     return (
         f"{row['transform']} / {row['method']} / {aggregates} / "
-        f"cov>={row['min_variable_coverage']:g}  "
+        f"cov>={row['min_variable_coverage']:g} / winsorize={winsorize:g}  "
         f"({row['config_hash'][:8]}, {int(row['rows']):,} rows)"
+    )
+
+
+def _staleness_warning(active_config: pd.Series) -> str | None:
+    """None if the config's recorded data_vintage matches the cache's
+    *current* manifest for every domain it was built from; otherwise a
+    message naming which domain(s) have been refreshed since (review item
+    C) - the app-side half of the same check cli.correlate makes before
+    trusting has_config."""
+    data_vintage = active_config.get("data_vintage")
+    if pd.isna(data_vintage):
+        return (
+            "This configuration predates data-vintage tracking, so staleness "
+            "against the current cache can't be checked."
+        )
+    vintage = json.loads(data_vintage)
+    stale_domains = [
+        domain
+        for domain, built_pulled_at in vintage.items()
+        if (domain_manifest_entry(domain) or {}).get("pulled_at") != built_pulled_at
+    ]
+    if not stale_domains:
+        return None
+    return (
+        f"The cache for {', '.join(sorted(stale_domains))} has been refreshed since "
+        "this configuration was built, so it no longer reflects the current cache. "
+        "Rebuild with `faostat-corr correlate` (a matching run rebuilds "
+        "automatically; a different one needs `--force`)."
     )
 
 
@@ -159,6 +199,14 @@ sort_by = st.sidebar.radio(
     "Sort by", ["abs_r", "r"], format_func=lambda s: "|r|" if s == "abs_r" else "r"
 )
 limit = st.sidebar.number_input("Rows to show", min_value=10, max_value=5000, value=200, step=10)
+hide_mechanical = st.sidebar.checkbox(
+    "Hide pairs related by definition (yield vs its own production/area, "
+    "the same item across domains, a domain derived from another)",
+    value=True,
+    help="Only has an effect against a store built with `--mechanical tag`; "
+    "the default `--mechanical exclude` build never stores these pairs in "
+    "the first place.",
+)
 
 
 def _none_if_any(value: str) -> str | None:
@@ -172,6 +220,7 @@ board = _query_leaderboard(
     int(min_overlap),
     sort_by,
     int(limit),
+    hide_mechanical,
 ).copy()
 
 if board.empty:
@@ -190,19 +239,35 @@ st.caption(
     "every row below belongs to this single build, so no pair appears twice under "
     "different settings."
 )
+built_at = active_config.get("built_at")
+if not pd.isna(built_at):
+    st.caption(f"Built **{built_at}**.")
+staleness_warning = _staleness_warning(active_config)
+if staleness_warning:
+    st.warning(staleness_warning)
 st.caption(
     "New to these numbers? See \"Understanding the correlations\" in the README "
     "for how to read a coefficient (transform, n, and the limits of pooled correlation)."
 )
 
-display_columns = ["label_a", "domain_a", "label_b", "domain_b", "r", "n", "transform", "method"]
+display_columns = [
+    "label_a",
+    "domain_a",
+    "label_b",
+    "domain_b",
+    "r",
+    "n",
+    "transform",
+    "method",
+    "relationship",
+]
 
 # Export the exact rows currently in view (this filter's board), with the
 # per-row provenance (transform/method/exclude_aggregates/
 # min_variable_coverage) that scatter reproducibility already depends on -
 # an exported table is then self-describing even though a single leaderboard
 # view can span several different build configurations at once.
-export_columns = display_columns + ["exclude_aggregates", "min_variable_coverage"]
+export_columns = display_columns + ["exclude_aggregates", "min_variable_coverage", "winsorize"]
 export_df = board[export_columns]
 csv_col, xlsx_col = st.columns(2)
 csv_col.download_button(
@@ -241,17 +306,23 @@ st.subheader(f"{row['label_a']} vs {row['label_b']}")
 
 row_exclude_aggregates = row.get("exclude_aggregates")
 row_min_variable_coverage = row.get("min_variable_coverage")
-if pd.isna(row_exclude_aggregates) or pd.isna(row_min_variable_coverage):
+row_winsorize = row.get("winsorize")
+if (
+    pd.isna(row_exclude_aggregates)
+    or pd.isna(row_min_variable_coverage)
+    or pd.isna(row_winsorize)
+):
     st.warning(
         "This row predates build-configuration tracking (aggregate exclusion / "
-        "coverage threshold weren't recorded yet), so the scatter can't be "
-        "reproduced exactly. Rebuild the store with `faostat-corr correlate "
-        "--force` to restore this for this row."
+        "coverage threshold / winsorize limit weren't all recorded yet), so "
+        "the scatter can't be reproduced exactly. Rebuild the store with "
+        "`faostat-corr correlate --force` to restore this for this row."
     )
     st.stop()
 
 row_exclude_aggregates = bool(row_exclude_aggregates)
 row_min_variable_coverage = float(row_min_variable_coverage)
+row_winsorize = float(row_winsorize)
 
 try:
     values_a, values_b, observation_keys = _pair_series(
@@ -260,6 +331,7 @@ try:
         row_exclude_aggregates,
         row["transform"],
         row["method"],
+        row_winsorize,
     )
 except ValueError:
     st.warning(
@@ -288,9 +360,32 @@ if not (r_matches and n_matches):
 st.caption(
     f"transform = **{row['transform']}**, method = **{row['method']}**, "
     f"aggregate areas **{'excluded' if row_exclude_aggregates else 'included'}**, "
-    f"min_variable_coverage = **{row_min_variable_coverage:g}** - the exact "
+    f"min_variable_coverage = **{row_min_variable_coverage:g}**, "
+    f"winsorize = **{row_winsorize:g}** - the exact "
     f"settings this row was built with. r = {row['r']:.3f}, n = {row['n']:,} "
     f"(recomputed from these {recomputed_n:,} plotted points: "
     f"r = {recomputed_r:.3f})."
 )
+
+if row["method"] == "spearman":
+    # The stored value ranks each variable's whole column once, then slices
+    # to this pair's overlap (transform.transforms.rank_transform, used for
+    # speed at scale); re-fetching under method="pearson" skips that ranking
+    # step, so `values_a`/`values_b` here are the raw transformed series,
+    # which exact_spearman then ranks only within this pair's own overlap
+    # (review item C) - a second, independent way to compute this row's
+    # Spearman r, worth showing alongside the stored (approximate) one.
+    raw_values_a, raw_values_b, raw_keys = _pair_series(
+        variable_a, variable_b, row_exclude_aggregates, row["transform"], "pearson", row_winsorize
+    )
+    exact_r = exact_spearman(scatter_dataframe(raw_values_a, raw_values_b, raw_keys))
+    st.caption(
+        f"Exact Spearman on this pair's own overlap (re-ranked from scratch, "
+        f"rather than sliced from each variable's whole-column ranking): "
+        f"r = {exact_r:.3f}, vs the stored approximation: r = {row['r']:.3f}. "
+        "These agree closely when the overlap is close to each variable's "
+        "full extent, and can diverge when it's a small, uneven slice of "
+        "either one."
+    )
+
 st.scatter_chart(scatter, x="x", y="y")

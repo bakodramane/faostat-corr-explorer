@@ -15,7 +15,7 @@ from faostat_corr.storage.cache import list_cached_domains, load_raw_multi
 from faostat_corr.storage.registry import build_variable_registry
 from faostat_corr.transform.filters import DEFAULT_MIN_VARIABLE_COVERAGE
 from faostat_corr.transform.standardize import standardize_columns
-from faostat_corr.transform.transforms import TRANSFORMS
+from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORMS
 
 ANY_ELEMENT = "(all elements)"
 METHODS = ("pearson", "spearman")
@@ -47,17 +47,20 @@ def _standardized_matrix(
     min_variable_coverage: float,
     transform: str,
     method: str,
+    winsorize: float,
 ):
     """Reuses the same rebuild + standardise pipeline the Leaderboard scatter
     and `faostat-corr correlate` use (app/rebuild.py, transform/standardize.py)
-    so the heatmap applies the identical aggregate-exclusion and coverage
-    filtering as the rest of the app, rather than a page-specific variant."""
+    so the heatmap applies the identical aggregate-exclusion, coverage, and
+    winsorisation as the rest of the app, rather than a page-specific
+    variant."""
     transformed, variables, _ = rebuild_transformed_matrix(
         [domain_code],
         exclude_aggregates=exclude_aggregates,
         min_variable_coverage=min_variable_coverage,
         transform=transform,
         method=method,
+        winsorize=winsorize,
     )
     return standardize_columns(transformed, variables)
 
@@ -74,8 +77,16 @@ default_domain_index = domains.index("QCL") if "QCL" in domains else 0
 domain = st.selectbox("Domain", domains, index=default_domain_index)
 
 st.sidebar.header("Configuration")
-transform = st.sidebar.selectbox("Transform", TRANSFORMS, index=TRANSFORMS.index("growth"))
+transform = st.sidebar.selectbox("Transform", TRANSFORMS, index=TRANSFORMS.index("logdiff"))
 method = st.sidebar.selectbox("Method", METHODS)
+winsorize = st.sidebar.number_input(
+    "Winsorize limit (clip each column's tails before correlating)",
+    min_value=0.0,
+    max_value=0.49,
+    value=DEFAULT_WINSORIZE_LIMIT,
+    step=0.01,
+    format="%.2f",
+)
 min_overlap = st.sidebar.number_input(
     "Minimum shared observations (min_overlap)",
     min_value=1,
@@ -121,7 +132,7 @@ max_variables = st.number_input(
 
 try:
     standardized, variables = _standardized_matrix(
-        domain, exclude_aggregates, min_variable_coverage, transform, method
+        domain, exclude_aggregates, min_variable_coverage, transform, method, winsorize
     )
 except FileNotFoundError as exc:
     st.error(str(exc))
@@ -148,6 +159,7 @@ st.caption(
     f"Domain **{domain}**, transform **{transform}**, method **{method}**, "
     f"aggregate areas **{'excluded' if exclude_aggregates else 'included'}**, "
     f"min_variable_coverage = **{min_variable_coverage:g}**, "
+    f"winsorize = **{winsorize:g}**, "
     f"min_overlap = **{int(min_overlap)}**. Element filter: **{element_choice}**. "
     f"Showing **{len(capped_variables)}** of {len(candidate_variables)} candidate "
     f"variable(s)"

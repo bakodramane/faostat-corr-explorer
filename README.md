@@ -2,7 +2,7 @@
 
 A locally run tool that measures how strongly FAOSTAT variables move together, within a single domain and across domains, and presents the results so that a user can find, for any variable, the others most closely related to it. It is built to help FAO staff and analysts identify predictive variables for imputation and modelling, and to explore the structure of the FAOSTAT database.
 
-Version 0.1.0.
+Version 0.2.0. See [`CHANGELOG.md`](CHANGELOG.md) for what changed since 0.1.0 — coefficients change in this release, and every store built before it needs rebuilding (`faostat-corr correlate --force`).
 
 See [`docs/architecture.md`](docs/architecture.md) for the full design and [`docs/build-prompt.md`](docs/build-prompt.md) for the milestone plan.
 
@@ -21,12 +21,14 @@ The application authenticates with the user's own Developer Portal account, cach
 ## Features
 
 - Within-domain and cross-domain correlation over the pooled country-year panel.
-- Six per-variable transforms: levels, log, growth, first difference (`diff`), within (two-way residuals), and rank.
-- Pearson and Spearman methods.
+- Eight per-variable transforms: levels, log, growth, log-difference (`logdiff`), first difference (`diff`), within (two-way residuals), within on logs (`within_log`), and rank. `within`/`within_log` use exact two-way demeaning (alternating projections), correct for the unbalanced panels FAOSTAT actually has, not just a balanced one.
+- Optional winsorisation, clipping each transformed column's tails before correlating, so a single extreme cell cannot dominate a coefficient.
+- Pearson and Spearman methods; a selected pair's exact Spearman (re-ranked within just that pair's overlap) is shown alongside the stored, faster-to-compute approximation.
 - Aggregate-area exclusion (individual countries kept, regional and World totals excluded by default).
 - Coverage controls: a minimum overlap for each pair and a minimum fill rate for each variable.
+- Relationships by definition (yield against its own production and area, the same item across domains, a domain derived from another) are classified and excluded from the top-K build by default, so they don't crowd out informative pairs; a build can tag them instead of excluding them.
 - Every coefficient reported with `n`, the number of shared country-year observations it rests on.
-- A DuckDB correlation store with fast leaderboard and correlate-against-one queries.
+- A DuckDB correlation store with fast leaderboard and correlate-against-one queries, tracking the data vintage each configuration was built from and warning when a stored build no longer matches the current cache.
 - CSV and Excel export with full provenance attached to every row.
 - Resilient data access: item-chunked API retrieval with a bulk-download fallback, a cache manifest, incremental refresh, and offline operation.
 
@@ -48,7 +50,7 @@ This pooling is deliberate. It lets the tool surface relationships that hold acr
 
 Pooling across years and countries introduces correlation that has nothing to do with a genuine relationship. Most FAOSTAT series trend upward, so any two rising series look correlated because both grow over time. Large countries produce large values for almost everything, so scale alone links unrelated variables across the cross-section. Under raw **levels**, these two effects can push a coefficient close to 1 where little real relationship exists.
 
-The transform strips these effects away. As an illustration, wheat production and wheat area harvested in the QCL domain correlate as follows (figures from the QCL data, aggregate areas excluded; exact values depend on the pull):
+The transform strips these effects away. As an illustration, wheat production and wheat area harvested in the QCL domain correlate as follows (figures from a 2026-07 pull of the QCL data, aggregate areas excluded; exact values depend on the pull):
 
 | Transform | r |
 |---|---|
@@ -59,6 +61,21 @@ The transform strips these effects away. As an illustration, wheat production an
 
 The **levels** figure of 0.86 is inflated: large wheat producers have both large area and large production, and both climb together over the decades. The **within** transform removes country size and shared year effects, and the coefficient settles at 0.34, the co-movement that remains once scale and trend are taken out. The relationship is real, and the raw figure overstates its strength. Choosing the transform, and seeing which one is active, is therefore central to reading any result.
 
+Two further transforms are available (`logdiff`, `within_log`), added in 0.2.0 as more outlier-robust alternatives to `growth` and `within` respectively — see the table below. They are not included in the worked example above, which predates them; `within`'s own figure there also predates 0.2.0's move to exact two-way demeaning (alternating projections, correct for FAOSTAT's unbalanced panels rather than only a balanced one), and is expected to be close to unchanged for a well-populated pair like this one, but has not been re-pulled to confirm.
+
+| Transform | Definition | Removes | Use |
+|---|---|---|---|
+| `levels` | raw values | nothing | baseline; interpret with caution |
+| `log` | natural log of positive values | scale (partially) | tames scale, keeps trend |
+| `growth` | year-on-year % change within country | common trend | simple co-movement; can be dominated by a small prior-year base |
+| `logdiff` | year-on-year log difference within country | common trend | the default: symmetric and bounded, unlike `growth` |
+| `diff` | first difference within country | trend, without `growth`'s low-base instability | co-movement in absolute terms |
+| `within` | two-way residuals (country and year effects removed) | country size and global year effects | isolates co-movement net of scale and trend |
+| `within_log` | `within`, applied to log-transformed values | as `within`, on a log scale | usually preferable to `within` for scale-heavy series |
+| `rank` | rank-transform (feeds Spearman) | — | robust to non-linearity and outliers |
+
+Any transform's output can optionally be winsorised (clipped at each column's own tails, default limit `0.01`) before correlating, which bounds how far a single extreme cell — most often produced by `growth` at a small prior-year base — can pull a coefficient. Set the limit to `0` to disable it.
+
 ### Reading a coefficient with confidence
 
 Four signals, all shown in the app, let you judge whether a correlation is trustworthy:
@@ -67,6 +84,8 @@ Four signals, all shown in the app, let you judge whether a correlation is trust
 2. **Consistency across transforms.** This is the strongest check. Rerun the pair under levels, growth, within, and rank. A relationship that stays strong across all of them is robust. One that is strong under levels and fades under within or growth was largely a trend or scale artefact.
 3. **Pearson against Spearman.** Close agreement points to a steady, roughly linear relationship. A large gap points to outliers or a non-linear pattern that a single Pearson figure would misrepresent.
 4. **The scatter.** Selecting a pair plots its country-year points. A tight, coherent cloud supports the coefficient. A plot that separates into several clouds, one per country with differing slopes, warns that the pooled figure is averaging over different behaviours, and the pair should be examined country by country.
+
+A stored Spearman coefficient is itself an approximation, chosen for speed: each variable is ranked once, over its own whole extent, before the pairwise-complete arithmetic slices the result down to a specific pair's shared overlap, rather than re-ranking from scratch for every pair. This matches an exact Spearman closely whenever a pair's overlap is close to each variable's full extent, which is the usual case, and can drift when the overlap is a small, unevenly distributed slice of either variable's range. The Leaderboard's detail panel recomputes the exact value for whichever pair is selected and shows it alongside the stored one, so this can be checked directly rather than assumed.
 
 ### One limitation to keep in mind
 
@@ -118,7 +137,7 @@ Pass `--domain` more than once for a multi-domain build; it defaults to `QCL` wh
 .venv\Scripts\python.exe -m faostat_corr.cli correlate --domain QCL
 ```
 
-`correlate` defaults to the `growth` transform and the `pearson` method, and excludes aggregate areas unless `--include-aggregates` is passed. Results are keyed by a hash of the scope, transform, method, and thresholds (min overlap, min variable coverage, aggregate exclusion, top-K), so re-running the same configuration reads from the store. Pass `--force` to rebuild after a data refresh.
+`correlate` defaults to the `logdiff` transform, the `pearson` method, and a winsorisation limit of `0.01` (`--winsorize 0` disables it), and excludes aggregate areas unless `--include-aggregates` is passed. `--mechanical exclude` (the default) drops a pair related by definition from top-K entirely, so an informative pair can take its slot instead; `--mechanical tag` keeps such a pair, ranked as normal, with its class recorded in the store. Results are keyed by a hash of the scope, transform, method, winsorisation limit, mechanical-pair setting, and thresholds (min overlap, min variable coverage, aggregate exclusion, top-K), so re-running the same configuration reads from the store. Each build also records which pull of the cache it used; running `correlate` again after a `refresh` rebuilds automatically once the cache has moved on, without needing `--force`, which remains available to force a rebuild regardless.
 
 **Refresh** re-pulls only domains whose cache is older than `--max-age-hours` (default 24), skipping those still fresh:
 
@@ -134,7 +153,7 @@ Pass `--domain` more than once for a multi-domain build; it defaults to `QCL` wh
 
 ## The dashboard
 
-The **explorer** page (`Home.py`) ranks the variables most correlated with a chosen target, with controls for transform, method, minimum overlap, minimum variable coverage, and aggregate inclusion. The **leaderboard** page shows the strongest pairs across the store, filterable by domain, transform, method, and overlap, with a scatter for any selected pair rebuilt from that row's own stored settings. The **heatmap** page shows a correlation grid for a constrained variable set within one domain. Each page states its active settings, shows `n` alongside `r`, offers CSV and Excel export, and links to the "Understanding the correlations" section above for how to read a coefficient.
+The **explorer** page (`Home.py`) ranks the variables most correlated with a chosen target, with controls for transform, method, winsorisation, minimum overlap, minimum variable coverage, aggregate inclusion, and hiding pairs related by definition; each candidate's relationship class is shown alongside `r` and `n`. The **leaderboard** page shows the strongest pairs across the store, filterable by domain and overlap for a chosen build configuration (transform, method, and thresholds are fixed by that configuration, not offered as separate filters that could contradict it), with the same "hide pairs related by definition" toggle, a scatter for any selected pair rebuilt from that row's own stored settings, an exact-Spearman comparison for a Spearman-method pair, and a warning when the selected configuration's data vintage no longer matches the current cache. The **heatmap** page shows a correlation grid for a constrained variable set within one domain. Each page states its active settings, shows `n` alongside `r`, offers CSV and Excel export, and links to the "Understanding the correlations" section above for how to read a coefficient.
 
 ---
 
@@ -143,6 +162,7 @@ The **explorer** page (`Home.py`) ranks the variables most correlated with a cho
 ```
 faostat-corr-explorer/
 ├── README.md
+├── CHANGELOG.md
 ├── LICENSE
 ├── .env.example
 ├── .gitignore
@@ -154,7 +174,7 @@ faostat-corr-explorer/
 │   ├── access/      # auth, catalogue, item-chunked and bulk fetch
 │   ├── storage/     # cache, registry, DuckDB correlation store
 │   ├── transform/   # transforms, filters, standardisation, wide matrix
-│   ├── engine/      # masked correlation, blocked top-K
+│   ├── engine/      # masked correlation, blocked top-K, mechanical relationships
 │   ├── app/         # Streamlit dashboard, rebuild, plotting, export
 │   │   ├── Home.py              # correlate-against-one explorer (landing page)
 │   │   └── pages/
@@ -186,7 +206,7 @@ Run the test suite through the virtual environment:
 .venv\Scripts\python.exe -m pytest -v
 ```
 
-The project ships a comprehensive automated suite (97 tests at the v0.1.0 hardening commit) plus `verify_all.py` for an end-to-end pass against live data.
+The project ships a comprehensive automated suite (97 tests at the v0.1.0 hardening commit; 139 at v0.2.0) plus `verify_all.py` for an end-to-end pass against live data.
 
 ## Implementation notes
 

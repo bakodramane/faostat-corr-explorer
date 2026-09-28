@@ -36,7 +36,7 @@ RAW_COLUMNS = [
 ]
 
 # 3 "Production" items + 1 "Area harvested" item, over 5 countries x 16
-# years - enough (area, year) overlap that growth-transform correlations
+# years - enough (area, year) overlap that logdiff-transform correlations
 # clear the page's default min_overlap=30 without needing to touch the
 # sidebar widget in every test.
 _AREAS = [("2", "Country2"), ("3", "Country3"), ("4", "Country4"), ("5", "Country5"), ("6", "Country6")]
@@ -103,7 +103,7 @@ def test_heatmap_page_renders_with_active_settings_stated_and_n_visible(monkeypa
 
     captions = " ".join(c.value for c in at.caption)
     assert "Domain **QCL**" in captions
-    assert "transform **growth**" in captions
+    assert "transform **logdiff**" in captions
     assert "method **pearson**" in captions
     assert "min_variable_coverage" in captions
 

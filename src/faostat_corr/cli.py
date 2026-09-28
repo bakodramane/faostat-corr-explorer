@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+from datetime import datetime, timezone
+from importlib.metadata import PackageNotFoundError, version
 
 from faostat_corr.access.auth import AuthManager
 from faostat_corr.access.catalogue import get_codes
@@ -11,8 +14,16 @@ from faostat_corr.access.fetcher import (
     fetch_domain,
 )
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP
-from faostat_corr.engine.topk import DEFAULT_BLOCK_SIZE, DEFAULT_TOP_K, build_topk_blocks
+from faostat_corr.engine.relationships import build_relationship_lookup
+from faostat_corr.engine.topk import (
+    DEFAULT_BLOCK_SIZE,
+    DEFAULT_MECHANICAL_MODE,
+    DEFAULT_TOP_K,
+    MECHANICAL_MODES,
+    build_topk_blocks,
+)
 from faostat_corr.storage.cache import (
+    domain_manifest_entry,
     is_domain_stale,
     load_area_registry_multi,
     load_raw_multi,
@@ -23,18 +34,25 @@ from faostat_corr.storage.correlation_store import (
     CORR_STORE_PATH,
     clear_config,
     compute_config_hash,
+    get_config_data_vintage,
     has_config,
     open_store,
     write_topk_block,
 )
-from faostat_corr.storage.registry import build_area_registry
+from faostat_corr.storage.registry import build_area_registry, build_variable_registry
 from faostat_corr.transform.filters import (
     DEFAULT_MIN_VARIABLE_COVERAGE,
     exclude_aggregate_areas,
     filter_by_variable_coverage,
 )
 from faostat_corr.transform.standardize import standardize_columns
-from faostat_corr.transform.transforms import TRANSFORMS, apply_transform, rank_transform
+from faostat_corr.transform.transforms import (
+    DEFAULT_WINSORIZE_LIMIT,
+    TRANSFORMS,
+    apply_transform,
+    rank_transform,
+    winsorize_columns,
+)
 from faostat_corr.transform.wide import build_wide_matrix
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -128,6 +146,27 @@ def refresh(
     build(stale, source=source, transient_failure_threshold=transient_failure_threshold)
 
 
+def _data_vintage(domains: list[str]) -> str:
+    """JSON-encoded {domain: pulled_at (or None if never built)} for a
+    build's scope, from the cache manifest - a build's own record of *which*
+    pull of each domain it was computed from, so a later run can tell
+    whether the cache has moved on since (review item C)."""
+    vintage = {domain: (domain_manifest_entry(domain) or {}).get("pulled_at") for domain in domains}
+    return json.dumps(vintage, sort_keys=True)
+
+
+def _package_version() -> str:
+    try:
+        return version("faostat-corr-explorer")
+    except PackageNotFoundError:
+        # An editable/unpackaged checkout (e.g. run straight from source
+        # without `pip install -e .`) has no distribution metadata to read;
+        # recorded as such rather than raising, since a missing version
+        # string shouldn't block a build the way a missing FAOSTAT
+        # credential would.
+        return "unknown"
+
+
 def correlate(
     domains: list[str],
     transform: str,
@@ -138,12 +177,14 @@ def correlate(
     top_k: int,
     block_size: int,
     force: bool,
+    winsorize: float = DEFAULT_WINSORIZE_LIMIT,
+    mechanical: str = DEFAULT_MECHANICAL_MODE,
 ) -> None:
     """Build the blocked top-K correlation store from cached domains
-    (architecture.md §4.1, §6.4): load -> filter -> transform -> standardise
-    -> blocked top-K -> DuckDB, skipping recompute when this exact
-    (scope, transform, method, thresholds) has already been built, unless
-    --force is passed (e.g. after a domain refresh)."""
+    (architecture.md §4.1, §6.4): load -> filter -> transform -> winsorize
+    -> standardise -> blocked top-K -> DuckDB, skipping recompute when this
+    exact (scope, transform, method, thresholds) has already been built,
+    unless --force is passed (e.g. after a domain refresh)."""
     config_hash = compute_config_hash(
         domains=domains,
         transform=transform,
@@ -152,20 +193,55 @@ def correlate(
         min_variable_coverage=min_variable_coverage,
         exclude_aggregates=exclude_aggregates,
         top_k=top_k,
+        winsorize=winsorize,
+        mechanical=mechanical,
     )
+    data_vintage = _data_vintage(domains)
     conn = open_store()
     if has_config(conn, config_hash) and not force:
+        stored_vintage = get_config_data_vintage(conn, config_hash)
+        if stored_vintage is None:
+            # Predates data_vintage tracking (pre-v0.2.0): staleness can't be
+            # checked, so this keeps the old behaviour - skip, as a v0.1.x
+            # build always did - rather than force an unrequested rebuild.
+            logger.info(
+                "Configuration %s already built (domains=%s, transform=%s, method=%s, "
+                "min_overlap=%d); data vintage predates tracking, so staleness can't "
+                "be checked. Skipping recompute. Pass --force to rebuild.",
+                config_hash,
+                domains,
+                transform,
+                method,
+                min_overlap,
+            )
+            return
+        if stored_vintage == data_vintage:
+            logger.info(
+                "Configuration %s already built (domains=%s, transform=%s, method=%s, "
+                "min_overlap=%d) from the current cache; skipping recompute. Pass "
+                "--force to rebuild anyway.",
+                config_hash,
+                domains,
+                transform,
+                method,
+                min_overlap,
+            )
+            return
+        # The finding this fixes (review item C): a `refresh` moves the
+        # cache manifest on, but a stored config's has_config match would
+        # otherwise keep serving results computed from the old pull until
+        # someone remembers --force. Comparing vintages here means that
+        # never has to be remembered.
         logger.info(
-            "Configuration %s already built (domains=%s, transform=%s, method=%s, "
-            "min_overlap=%d); skipping recompute. Pass --force to rebuild.",
+            "Configuration %s was last built from an older cache pull "
+            "(stored vintage %s, current cache vintage %s); rebuilding rather "
+            "than serving a stale result.",
             config_hash,
-            domains,
-            transform,
-            method,
-            min_overlap,
+            stored_vintage,
+            data_vintage,
         )
-        return
-    if force:
+        clear_config(conn, config_hash)
+    elif force:
         clear_config(conn, config_hash)
 
     logger.info("Loading cached raw data for domains: %s", domains)
@@ -174,23 +250,41 @@ def correlate(
         raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
     raw = filter_by_variable_coverage(raw, min_variable_coverage)
 
+    # Built from this same build's own raw data (review item A4), so the
+    # classifier's item/element labels always match whatever this scope's
+    # domains actually call things, rather than a table maintained
+    # separately from the data it describes.
+    relationship_lookup = build_relationship_lookup(build_variable_registry(raw))
+
     wide = build_wide_matrix(raw)
     transformed = apply_transform(wide.values, wide.observation_keys, transform)
+    transformed = winsorize_columns(transformed, winsorize)
     if method == "spearman":
         transformed = rank_transform(transformed)
     standardized, variables = standardize_columns(transformed, wide.variables)
 
+    package_version = _package_version()
+    built_at = datetime.now(timezone.utc).isoformat()
+
     logger.info(
         "Building blocked top-%d correlations over %d variables "
-        "(block_size=%d, min_overlap=%d)...",
+        "(block_size=%d, min_overlap=%d, winsorize=%g, mechanical=%s)...",
         top_k,
         len(variables),
         block_size,
         min_overlap,
+        winsorize,
+        mechanical,
     )
     rows_written = 0
     for block in build_topk_blocks(
-        standardized, variables, top_k=top_k, block_size=block_size, min_overlap=min_overlap
+        standardized,
+        variables,
+        top_k=top_k,
+        block_size=block_size,
+        min_overlap=min_overlap,
+        mechanical=mechanical,
+        relationship_lookup=relationship_lookup,
     ):
         write_topk_block(
             conn,
@@ -200,6 +294,10 @@ def correlate(
             config_hash=config_hash,
             exclude_aggregates=exclude_aggregates,
             min_variable_coverage=min_variable_coverage,
+            winsorize=winsorize,
+            data_vintage=data_vintage,
+            package_version=package_version,
+            built_at=built_at,
         )
         rows_written += len(block)
 
@@ -281,7 +379,13 @@ def main(argv: list[str] | None = None) -> None:
         "once for a multi-domain (cross-domain) build (default: QCL).",
     )
     correlate_parser.add_argument(
-        "--transform", choices=TRANSFORMS, default="growth"
+        # "logdiff" (review item A2) is the default rather than "growth": a
+        # log difference is symmetric and bounded, where growth's ratio can
+        # reach several thousand percent at a small prior-year base and then
+        # dominate a column's variance after standardisation. "growth" stays
+        # available for anyone who wants it, or who is comparing against an
+        # older (pre-0.2.0) build.
+        "--transform", choices=TRANSFORMS, default="logdiff"
     )
     correlate_parser.add_argument(
         "--method", choices=("pearson", "spearman"), default="pearson"
@@ -293,6 +397,14 @@ def main(argv: list[str] | None = None) -> None:
         "--min-variable-coverage", type=float, default=DEFAULT_MIN_VARIABLE_COVERAGE
     )
     correlate_parser.add_argument(
+        "--winsorize",
+        type=float,
+        default=DEFAULT_WINSORIZE_LIMIT,
+        help="Clip each transformed column at its own [limit, 1-limit] "
+        "quantiles before correlating, to bound the influence of a single "
+        "extreme cell (default: %(default)s). 0 disables winsorisation.",
+    )
+    correlate_parser.add_argument(
         "--include-aggregates",
         action="store_true",
         help="Include aggregate areas (regions, income groups, World) instead "
@@ -300,6 +412,17 @@ def main(argv: list[str] | None = None) -> None:
     )
     correlate_parser.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
     correlate_parser.add_argument("--block-size", type=int, default=DEFAULT_BLOCK_SIZE)
+    correlate_parser.add_argument(
+        "--mechanical",
+        choices=MECHANICAL_MODES,
+        default=DEFAULT_MECHANICAL_MODE,
+        help="How to handle a pair related by construction (yield vs its own "
+        "production and area, the same item across domains, a domain "
+        "derived from another): 'exclude' (default) drops it from top-K "
+        "entirely, so an informative pair can take its slot instead; 'tag' "
+        "keeps it, ranked as normal, with its class recorded in the stored "
+        "'relationship' column.",
+    )
     correlate_parser.add_argument(
         "--force",
         action="store_true",
@@ -332,6 +455,8 @@ def main(argv: list[str] | None = None) -> None:
             top_k=args.top_k,
             block_size=args.block_size,
             force=args.force,
+            winsorize=args.winsorize,
+            mechanical=args.mechanical,
         )
 
 

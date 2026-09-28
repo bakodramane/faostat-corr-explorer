@@ -5,7 +5,7 @@ import pandas as pd
 
 from faostat_corr.storage.cache import load_area_registry_multi, load_raw_multi
 from faostat_corr.transform.filters import exclude_aggregate_areas, filter_by_variable_coverage
-from faostat_corr.transform.transforms import apply_transform, rank_transform
+from faostat_corr.transform.transforms import apply_transform, rank_transform, winsorize_columns
 from faostat_corr.transform.wide import ObservationKey, VariableId, build_wide_matrix
 
 
@@ -16,11 +16,13 @@ def rebuild_transformed_matrix(
     min_variable_coverage: float,
     transform: str,
     method: str,
+    winsorize: float = 0.0,
 ) -> tuple[np.ndarray, list[VariableId], list[tuple[str, int]]]:
     """Rebuild the transformed wide matrix under an exact build
     configuration: the same load -> filter(aggregates) -> filter(coverage)
-    -> transform -> (rank if spearman) pipeline faostat_corr.cli.correlate
-    uses before standardising and running the blocked top-K builder.
+    -> transform -> winsorize -> (rank if spearman) pipeline
+    faostat_corr.cli.correlate uses before standardising and running the
+    blocked top-K builder.
 
     Used by the leaderboard scatter to reproduce a stored row's exact
     points from its own recorded provenance, rather than from whatever a
@@ -34,6 +36,7 @@ def rebuild_transformed_matrix(
     raw = filter_by_variable_coverage(raw, min_variable_coverage)
     wide = build_wide_matrix(raw)
     transformed = apply_transform(wide.values, wide.observation_keys, transform)
+    transformed = winsorize_columns(transformed, winsorize)
     if method == "spearman":
         transformed = rank_transform(transformed)
     return transformed, wide.variables, wide.observation_keys
@@ -65,6 +68,7 @@ def rebuild_pair_series(
     exclude_aggregates: bool,
     transform: str,
     method: str,
+    winsorize: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, list[ObservationKey]]:
     """Rebuild just the two selected variables' transformed series - not the
     whole domain's wide matrix - to plot a leaderboard pair's scatter.
@@ -72,16 +76,22 @@ def rebuild_pair_series(
     This yields r and n identical to rebuild_transformed_matrix (proven in
     tests/test_scatter_provenance.py) at a fraction of the cost, because:
 
-    - All six transforms are per-variable (architecture.md §3.1): levels,
-      log, growth, diff, within and rank each depend only on a single
-      variable's own series. `within`'s two-way residual
+    - Every transform is per-variable (architecture.md §3.1): levels, log,
+      growth, diff, logdiff, within, within_log and rank each depend only on
+      a single variable's own series. `within`'s two-way residual
       x_it - mean_i - mean_t + grand_mean uses only that variable's own
-      country- and year-means; growth/diff's previous-year lookup returns a
-      variable's own prior value or NaN, unaffected by which other variables
-      share the observation index. Extra rows a full-domain matrix would
-      carry (observation keys where only some third variable has data) are
-      NaN for both of these two columns and drop out of the pairwise-complete
-      scatter, so they can't change the result.
+      country- and year-means; growth/diff/logdiff's previous-year lookup
+      returns a variable's own prior value or NaN, unaffected by which other
+      variables share the observation index. Extra rows a full-domain matrix
+      would carry (observation keys where only some third variable has data)
+      are NaN for both of these two columns and drop out of the
+      pairwise-complete scatter, so they can't change the result.
+    - Winsorisation (review item A2) is also per-column: `winsorize_columns`
+      computes each column's clipping bounds from that column's own
+      non-missing values via `np.nanquantile`, so the extra NaN rows a
+      full-domain matrix carries (as above) cannot shift the bounds, and the
+      extra columns a full-domain matrix carries are clipped independently
+      and never touch these two.
     - Pearson r is invariant to the global per-column standardisation the
       store applies (architecture.md §4.2), and a pair's r/n depend only on
       the two columns' shared support.
@@ -104,6 +114,7 @@ def rebuild_pair_series(
     raw = raw.loc[_pair_row_mask(raw, variable_a, variable_b)]
     wide = build_wide_matrix(raw)
     transformed = apply_transform(wide.values, wide.observation_keys, transform)
+    transformed = winsorize_columns(transformed, winsorize)
     if method == "spearman":
         transformed = rank_transform(transformed)
 

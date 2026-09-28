@@ -56,17 +56,23 @@ Most FAOSTAT series trend upward and scale with country size. Correlating raw **
 |---|---|---|
 | `levels` | raw values | baseline; interpret with caution |
 | `log` | natural log of positive values | tames scale, keeps trend |
-| `growth` | year-on-year % change within country | removes common trend; good default for "predictive co-movement" |
-| `diff` | first difference within country | removes trend without ratio instability at low bases |
-| `within` | two-way residuals: demean by country and by year | isolates co-movement net of country size and global year effects |
+| `growth` | year-on-year % change within country | removes common trend; can be dominated by a small prior-year base |
+| `logdiff` | year-on-year log difference within country | removes common trend; symmetric and bounded, unlike `growth` - the default (v0.2.0, review item A2) |
+| `diff` | first difference within country | removes trend without `growth`'s low-base ratio instability |
+| `within` | two-way residuals: demean by country and by year (exact two-way demeaning via alternating projections, v0.2.0 - see below) | isolates co-movement net of country size and global year effects |
+| `within_log` | `within`, applied to log-transformed values (v0.2.0) | as `within`, but avoids large producers dominating residual variance |
 | `rank` | rank-transform (feeds Spearman) | robust to non-linearity and outliers |
 
-**Recommended default:** `growth` or `within`, with Spearman available as a robustness check. The app must make the transform visible and switchable, never silent.
+**Recommended default:** `logdiff` or `within_log`, with Spearman available as a robustness check. The app must make the transform visible and switchable, never silent.
+
+**Winsorisation** (v0.2.0, review item A2): any transform's output can optionally be clipped at each column's own `[limit, 1-limit]` quantiles (computed from that column's own non-missing values) before correlating, default limit `0.01`. This bounds how much a single extreme cell - most often produced by `growth` at a small prior-year base, but possible after any transform - can dominate that column's variance once standardised, and therefore how much it alone can drive a pairwise coefficient. `limit = 0` disables it. Applied after the transform and before ranking (for Spearman), so it composes with every transform and with both methods.
+
+**Exact two-way demeaning** (v0.2.0, review item A3): `within` and `within_log` compute their residual by alternating projections - subtract the current area-group mean, then the current year-group mean, repeat until the largest remaining change is below a small tolerance or 50 rounds - rather than the textbook closed form `x_it - mean_i - mean_t + grand_mean`. That closed form is exact only for a *balanced* panel (every area-year cell present); FAOSTAT panels are unbalanced (countries start and stop reporting in different years), and on an unbalanced panel the closed form leaves the residual with nonzero area and year means. Alternating projections converges to the residual that is mean-zero within every area and every year simultaneously - the correct two-way within-transformed residual for both balanced and unbalanced panels - and reduces to the closed form's own answer when the panel happens to be balanced.
 
 ### 3.2 Correlation methods
 
 - **Pearson** on the chosen transform.
-- **Spearman** implemented as Pearson on rank-transformed columns (average ranks for ties). Robust to monotonic non-linearity and to the heavy tails common in agricultural data.
+- **Spearman** implemented as Pearson on rank-transformed columns (average ranks for ties). Robust to monotonic non-linearity and to the heavy tails common in agricultural data. Each column is ranked once, over its own whole extent, before the masked pairwise-complete machinery slices the result to a specific pair's shared overlap - an approximation, traded for the speed of reusing Pearson's own single-pass machinery rather than re-ranking per pair, that matches an exact Spearman closely when a pair's overlap is close to each variable's full extent and can drift when the overlap is a small, uneven subset of either one's range (v0.2.0, review item C). The dashboard's detail panel for a selected pair also computes the exact value (ranked fresh within just that pair's overlap) for comparison.
 
 ### 3.3 Aggregate-area handling
 
@@ -82,6 +88,20 @@ FAOSTAT area lists mix individual countries with aggregates (regions, income gro
 - With thousands of pairs, many high correlations arise by chance (multiple testing). Results are exploratory feature-selection aids, not confirmatory findings.
 - Correlation is not causation and a high correlate is not guaranteed to be a good imputation predictor out of sample; coverage and stability matter.
 - Value domains carry nominal-vs-real and currency effects; the transform choice partly mitigates this.
+
+### 3.6 Relationships by definition (v0.2.0, review item A4)
+
+Some of the strongest pairs in a leaderboard are related by construction rather than by any genuine co-movement, and crowd out informative pairs from a bounded top-K:
+
+- **identity** - same domain, same item, two elements that are definitionally linked (yield = production ÷ area-or-stock, e.g. `Area harvested` / `Production` / `Yield` for a crop, or `Producing Animals/Slaughtered` / `Production` / `Yield or Carcass Weight` for livestock). Matched on the element *label* text already present in the cached data, not a numeric code.
+- **same_item** - the same item code *and* item label in two different domains. Checking the label as well as the code, rather than assuming two domains' item classifications align on a shared numeric code, is deliberate: a coincidental code collision between two domains describing different things must not be flagged as the same item.
+- **derived_domain** - one domain computed from another for the same item (Value of Production or a Production Index, both derived from QCL's own quantities).
+
+`engine.relationships.classify_pair` returns one of `identity`, `same_item`, `derived_domain`, or `none`, from a lookup built once per build (`build_relationship_lookup`) over whichever domains are in scope - self-verifying against the data actually being correlated, rather than a fixed compatibility table for FAOSTAT's full domain catalogue. `engine.topk.build_topk_blocks` applies this before top-K selection: `mechanical="exclude"` (the default) sets a classified pair's `r` to `NaN` before ranking, so the freed slot goes to the next-best genuinely unrelated pair; `mechanical="tag"` keeps it, ranked as normal, with its class recorded in the store's `relationship` column. Both the explorer and the leaderboard offer a "hide pairs related by definition" toggle, which only has visible effect against a `tag`-mode store (an `exclude`-mode store never stores anything else).
+
+### 3.7 Data vintage and build provenance (v0.2.0, review item C)
+
+Every build records, alongside its `config_hash`, which pull of each in-scope domain (`pulled_at` from the cache manifest) it was computed from, the installed package version, and a build timestamp. `config_hash` alone answers "has this exact configuration been built", but not "was it built from the data that is in the cache *now*" - after an incremental `refresh` moves a domain's manifest entry on, a configuration that still matches on scope/transform/method/thresholds would otherwise keep serving the old build indefinitely, since nothing about the hash changed. `cli.correlate` compares a stored configuration's recorded vintage against the current manifest before trusting a hash match, and rebuilds automatically when the cache has moved on, without requiring `--force`. The leaderboard shows a configuration's build time and warns when its recorded vintage no longer matches the current cache, for the same reason surfaced in the CLI.
 
 ---
 
@@ -116,11 +136,14 @@ r[n < min_overlap] = NaN
 
 This is fully vectorised and fast. **Correlate-against-one** is the single-vector version and returns instantly even on very large scopes. Spearman uses the same machinery on rank-transformed columns.
 
+**Precision (v0.2.0, review item C):** standardisation keeps the *global* per-column sums above from overflowing float32, but does not on its own prevent *cancellation* in the `n·Sxy − Sx·Sy` form: a specific pair's pairwise-complete subset can still sit far from the columns' global means (an outlier-heavy transform, or simply an uneven subset), and with `n` in the thousands, subtracting two similar-magnitude float32 sums there can lose the underlying signal entirely. The five products above (`n`, `Sx`, `Sy`/`Sx` by symmetry, `Sxx`, `Syy`/`Sxx` by symmetry, `Sxy`) are accumulated in float64 for exactly this case, at the cost of the transient block-vs-full arrays this step itself holds - never the input matrix, and never the stored result, both of which stay float32.
+
 ### 4.3 Memory envelope
 
 - Common observation index ≈ 200 countries × ~65 years ≈ 13,000 rows.
 - A 20,000-column `float32` matrix ≈ 1 GB — loads on a workstation; one-vs-all is a matrix–vector product.
 - A full 20,000² result ≈ 1.6 GB — borderline but feasible; 50,000² needs blocking. Hence top-K persistence for the leaderboard and on-demand one-vs-all for the explorer.
+- The float64 accumulation above roughly doubles the transient peak of one block's own intermediate products during that step specifically (`block_size * n_vars * 8 bytes`, not `* 4`), not the stored top-K result or the input matrix, both of which are unaffected.
 
 ---
 
@@ -195,10 +218,10 @@ flowchart TB
 - **Correlation store** — DuckDB is the recommended engine: it queries large correlation tables fast, answers "top correlates of X" with a simple SQL filter, and needs no server. Parquet is a lighter alternative.
 
 ### 6.3 Transform layer
-Reshapes long data to the wide observation matrix, applies aggregate-area and coverage filters, then applies the selected transform and standardisation.
+Reshapes long data to the wide observation matrix, applies aggregate-area and coverage filters, then applies the selected transform, optional winsorisation (§3.1), and standardisation.
 
 ### 6.4 Correlation engine
-Implements §4.2 for Pearson and Spearman, the one-vs-all fast path for the explorer, and the blocked top-K builder for the leaderboard. Results are keyed by a hash of `(scope, transform, method, thresholds)` so a given configuration is computed once and cached.
+Implements §4.2 for Pearson and Spearman, the one-vs-all fast path for the explorer, and the blocked top-K builder for the leaderboard, which also classifies and (by default) excludes pairs related by definition (§3.6). Results are keyed by a hash of `(scope, transform, method, winsorisation limit, mechanical-pair setting, thresholds)` so a given configuration is computed once and cached; each build additionally records the data vintage it was computed from (§3.7), checked separately from the hash before a cache hit is trusted.
 
 ### 6.5 Application layer
 See §8.
@@ -220,10 +243,10 @@ A CLI that runs a full build (ingest → matrix → correlate → persist) and i
 
 ## 8. Dashboard specification
 
-- **Leaderboard** — sortable, filterable table of top variable pairs. Filters: source domain, target domain, transform, method, `min_overlap`. Each row shows both labels, `r`, `n`, and both domains. Clicking a pair opens a scatter of the two transformed series and a country-year overlay.
-- **Correlate-against-one** — a searchable variable picker, then a ranked list of correlates with `r` and `n`, a scatter for the selected correlate, and a time-series overlay. This is the core imputation-support view.
+- **Leaderboard** — sortable, filterable table of top variable pairs, scoped to one stored build configuration at a time (transform/method/thresholds are fixed by that choice, not offered as separate filters that could contradict it). Filters: source domain, target domain, `min_overlap`, hide pairs related by definition (§3.6). Each row shows both labels, `r`, `n`, both domains, and the pair's relationship class. Clicking a pair opens a scatter of the two transformed series (and, for a Spearman-method row, the exact Spearman alongside the stored approximation, §3.2); a country-year overlay is not yet implemented (tracked for a later release). The page also shows the active configuration's build time and warns when its recorded data vintage no longer matches the current cache (§3.7).
+- **Correlate-against-one** — a searchable variable picker, then a ranked list of correlates with `r`, `n`, and relationship class, and a "hide pairs related by definition" toggle; a scatter and time-series overlay for the selected correlate are not yet implemented (tracked for a later release). This is the core imputation-support view.
 - **Within-domain heatmap** — a correlation heatmap for a single chosen domain.
-- **Configuration panel** — transform, method, thresholds, aggregate-area toggle; changing these recomputes from cache where available.
+- **Configuration panel** — transform, method, winsorisation limit, thresholds, aggregate-area toggle; changing these recomputes from cache where available.
 - **Export** — CSV and Excel of any visible table, with timestamped filenames.
 
 ---
@@ -233,7 +256,7 @@ A CLI that runs a full build (ingest → matrix → correlate → persist) and i
 - **API → bulk fallback** — if the API is unavailable or rate-limited, fall back to bulk domain downloads.
 - **Offline mode** — if both are unavailable, operate on the cached parquet so the dashboard stays usable.
 - **Incremental refresh** — re-pull only domains whose manifest timestamp is older than a threshold.
-- **Correlation cache** — configuration-hashed results avoid recomputation.
+- **Correlation cache** — configuration-hashed results avoid recomputation, checked against the cache's current data vintage (§3.7) before a hash match is trusted, so a `refresh` cannot leave a stored configuration silently stale.
 
 ---
 

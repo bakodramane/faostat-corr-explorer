@@ -55,7 +55,12 @@ def open_store(path: Path = CORR_STORE_PATH) -> duckdb.DuckDBPyConnection:
             domain_b VARCHAR,
             config_hash VARCHAR,
             exclude_aggregates BOOLEAN,
-            min_variable_coverage DOUBLE
+            min_variable_coverage DOUBLE,
+            winsorize DOUBLE,
+            relationship VARCHAR,
+            data_vintage VARCHAR,
+            package_version VARCHAR,
+            built_at VARCHAR
         )
         """
     )
@@ -63,6 +68,27 @@ def open_store(path: Path = CORR_STORE_PATH) -> duckdb.DuckDBPyConnection:
     conn.execute(
         f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS min_variable_coverage DOUBLE"
     )
+    # winsorize (review item A2, v0.2.0): NULL for any row written before this
+    # column existed, same as exclude_aggregates/min_variable_coverage above -
+    # never backfilled with a guess, only restored by a --force rebuild of
+    # that config.
+    conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS winsorize DOUBLE")
+    # relationship (review item A4, v0.2.0): NULL for a pre-existing row
+    # rather than assumed "none" - an old row's pair was never checked
+    # against the classifier at all, which is a different state from having
+    # been checked and found unrelated.
+    conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS relationship VARCHAR")
+    # data_vintage/package_version/built_at (review item C, v0.2.0): NOT part
+    # of config_hash - they record *when* and *from what data* a config was
+    # built, not *what* was built, so a re-run of an unchanged configuration
+    # still hits has_config and skips recompute. Instead, cli.correlate
+    # compares a stored config's data_vintage against the current cache
+    # manifest before trusting has_config, and rebuilds if the cache has
+    # moved on since - this is what actually fixes the finding (a stale
+    # store silently outliving a `refresh`), rather than the hash itself.
+    conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS data_vintage VARCHAR")
+    conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS package_version VARCHAR")
+    conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS built_at VARCHAR")
     return conn
 
 
@@ -75,10 +101,21 @@ def compute_config_hash(
     min_variable_coverage: float,
     exclude_aggregates: bool,
     top_k: int,
+    winsorize: float = 0.0,
+    mechanical: str = "exclude",
 ) -> str:
     """Stable hash of a build's (scope, transform, method, thresholds), so a
     re-run of the same configuration can read the store (via has_config)
-    instead of recomputing the blocked top-K build (architecture.md §6.4)."""
+    instead of recomputing the blocked top-K build (architecture.md §6.4).
+
+    winsorize (review item A2, v0.2.0) changes the coefficients a build
+    produces exactly as much as transform or the thresholds do, so it is
+    part of the hash like everything else here, rather than a cosmetic
+    setting layered on afterwards. mechanical (review item A4, v0.2.0)
+    likewise changes *which pairs* a build stores - "exclude" drops a
+    classified pair from top-K entirely, freeing its slot for another pair -
+    so two builds differing only in this setting are different builds, not
+    the same one re-labelled."""
     payload = {
         "domains": sorted(domains),
         "transform": transform,
@@ -87,6 +124,8 @@ def compute_config_hash(
         "min_variable_coverage": min_variable_coverage,
         "exclude_aggregates": exclude_aggregates,
         "top_k": top_k,
+        "winsorize": winsorize,
+        "mechanical": mechanical,
     }
     encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:16]
@@ -104,6 +143,18 @@ def clear_config(conn: duckdb.DuckDBPyConnection, config_hash: str) -> None:
     conn.execute(f"DELETE FROM {TABLE_NAME} WHERE config_hash = ?", [config_hash])
 
 
+def get_config_data_vintage(conn: duckdb.DuckDBPyConnection, config_hash: str) -> str | None:
+    """The data_vintage recorded for a config_hash already in the store, or
+    None if the config isn't present, or predates data_vintage tracking
+    (v0.1.x). cli.correlate compares this against the current cache manifest
+    before trusting has_config, so a store isn't silently served stale after
+    a `refresh` (review item C)."""
+    row = conn.execute(
+        f"SELECT data_vintage FROM {TABLE_NAME} WHERE config_hash = ? LIMIT 1", [config_hash]
+    ).fetchone()
+    return row[0] if row else None
+
+
 def write_topk_block(
     conn: duckdb.DuckDBPyConnection,
     block: pd.DataFrame,
@@ -113,18 +164,31 @@ def write_topk_block(
     config_hash: str,
     exclude_aggregates: bool,
     min_variable_coverage: float,
+    winsorize: float = 0.0,
+    data_vintage: str | None = None,
+    package_version: str | None = None,
+    built_at: str | None = None,
 ) -> None:
     """Write one block's top-K rows (as yielded by
-    engine.topk.build_topk_blocks: var_a, var_b, r, n keyed by variable_id
-    tuple) to the store, tagged with this build's method/transform/
-    config_hash and full provenance (exclude_aggregates,
-    min_variable_coverage) - everything a later scatter needs to rebuild
-    the exact two-variable slice that produced this row, rather than
-    reapplying whatever a viewer's current widget state happens to be.
-    Called once per block so results land incrementally rather than being
-    accumulated in memory across the whole build."""
+    engine.topk.build_topk_blocks: var_a, var_b, r, n, relationship keyed by
+    variable_id tuple) to the store, tagged with this build's
+    method/transform/config_hash, full provenance (exclude_aggregates,
+    min_variable_coverage, winsorize) that a later scatter needs to rebuild
+    the exact two-variable slice that produced this row, and build metadata
+    (data_vintage, package_version, built_at) that is recorded but not part
+    of what a scatter replays. Called once per block so results land
+    incrementally rather than being accumulated in memory across the whole
+    build.
+
+    `block["relationship"]` is optional: a block from a caller that predates
+    review item A4 (or a test fixture not exercising it) is stored as "none"
+    for every row, the same value build_topk_blocks itself defaults to when
+    given no relationship_lookup - a caller that never classifies anything
+    and a caller that classifies and finds nothing related read identically
+    from the store afterwards."""
     if block.empty:
         return
+    relationship = block["relationship"] if "relationship" in block.columns else "none"
     to_write = pd.DataFrame(
         {
             "var_a": [_variable_str(v) for v in block["var_a"]],
@@ -138,12 +202,18 @@ def write_topk_block(
             "config_hash": config_hash,
             "exclude_aggregates": exclude_aggregates,
             "min_variable_coverage": min_variable_coverage,
+            "winsorize": winsorize,
+            "relationship": relationship,
+            "data_vintage": data_vintage,
+            "package_version": package_version,
+            "built_at": built_at,
         }
     )
     conn.execute(
         f"INSERT INTO {TABLE_NAME} "
         "SELECT var_a, var_b, r, n, method, transform, domain_a, domain_b, config_hash, "
-        "exclude_aggregates, min_variable_coverage "
+        "exclude_aggregates, min_variable_coverage, winsorize, relationship, "
+        "data_vintage, package_version, built_at "
         "FROM to_write"
     )
 
@@ -159,10 +229,12 @@ def list_configs(conn: duckdb.DuckDBPyConnection) -> pd.DataFrame:
     return conn.execute(
         f"""
         SELECT config_hash, transform, method, exclude_aggregates,
-               min_variable_coverage, COUNT(*) AS rows
+               min_variable_coverage, winsorize, data_vintage, package_version,
+               built_at, COUNT(*) AS rows
         FROM {TABLE_NAME}
         GROUP BY config_hash, transform, method, exclude_aggregates,
-                 min_variable_coverage
+                 min_variable_coverage, winsorize, data_vintage, package_version,
+                 built_at
         ORDER BY rows DESC, config_hash
         """
     ).fetchdf()
@@ -179,6 +251,7 @@ def correlates_of(
     min_overlap: int = 0,
     sort_by: str = "abs_r",
     limit: int | None = None,
+    hide_mechanical: bool = False,
 ) -> pd.DataFrame:
     """Stored correlates of one variable, filtered and sorted by r (or |r|).
 
@@ -187,7 +260,16 @@ def correlates_of(
     with aggregates included and excluded) would return the same var_b twice
     with different n, which a caller cannot disambiguate. config_hash pins the
     whole configuration (scope, thresholds, top_k); exclude_aggregates is the
-    coarser of the two, kept for callers that only care about that axis."""
+    coarser of the two, kept for callers that only care about that axis.
+
+    hide_mechanical (review item A4) drops any row whose relationship is not
+    "none" - a build made with mechanical="exclude" (the default) never
+    stores anything else, so this only has visible effect against a
+    mechanical="tag" build, where it is the query-side equivalent of the
+    "Hide pairs related by definition" checkbox. A pre-v0.2.0 row's
+    relationship is NULL (never classified at all, not classified and found
+    unrelated - see write_topk_block), so it is excluded from a hide_mechanical
+    query along with genuinely related pairs, until that row is rebuilt."""
     domain = variable_id[0]
     clauses = ["domain_a = ?", "var_a = ?", "n >= ?"]
     params: list = [domain, _variable_str(variable_id), min_overlap]
@@ -203,6 +285,8 @@ def correlates_of(
     if config_hash is not None:
         clauses.append("config_hash = ?")
         params.append(config_hash)
+    if hide_mechanical:
+        clauses.append("relationship = 'none'")
 
     sql = (
         f"SELECT * FROM {TABLE_NAME} WHERE {' AND '.join(clauses)} "
@@ -226,6 +310,7 @@ def leaderboard(
     min_overlap: int = 0,
     sort_by: str = "abs_r",
     limit: int = 100,
+    hide_mechanical: bool = False,
 ) -> pd.DataFrame:
     """Global leaderboard of stored correlate pairs, filtered by domain,
     transform, method, exclude_aggregates/config_hash, and min_overlap,
@@ -235,7 +320,10 @@ def leaderboard(
     a store holding more than one configuration would otherwise list the same
     pair twice with different n (once per config), which a viewer cannot tell
     apart. config_hash pins the whole configuration; exclude_aggregates is the
-    coarser axis, for callers filtering only on that."""
+    coarser axis, for callers filtering only on that.
+
+    hide_mechanical (review item A4) drops any row whose relationship is not
+    "none" - see correlates_of's docstring for the same option."""
     clauses = ["n >= ?"]
     params: list = [min_overlap]
     for column, value in (
@@ -249,6 +337,8 @@ def leaderboard(
         if value is not None:
             clauses.append(f"{column} = ?")
             params.append(value)
+    if hide_mechanical:
+        clauses.append("relationship = 'none'")
 
     sql = (
         f"SELECT * FROM {TABLE_NAME} WHERE {' AND '.join(clauses)} "
