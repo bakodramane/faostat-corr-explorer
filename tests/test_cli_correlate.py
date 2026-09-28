@@ -238,3 +238,34 @@ def test_mechanical_setting_recorded_on_stored_rows(monkeypatch, tmp_path):
     conn.close()
 
     assert stored_mechanical == "tag"
+
+
+def test_export_store_writes_parquet_via_cli_function(monkeypatch, tmp_path):
+    """review item B7: cli.export_store() (the `export-store` subcommand's
+    implementation) must reach the same store the rest of this test module
+    patches to - storage.correlation_store.export_store_to_parquet's own
+    unit tests cover the parquet-writing maths."""
+    _seed(monkeypatch, tmp_path)
+    _run_correlate()
+
+    out_path = tmp_path / "export" / "store.parquet"
+    cli.export_store(out=str(out_path))
+
+    assert out_path.exists()
+    exported = pd.read_parquet(out_path)
+    assert len(exported) > 0
+
+
+def test_export_store_via_main_argv_with_config_hash_filter(monkeypatch, tmp_path):
+    store_path = _seed(monkeypatch, tmp_path)
+    _run_correlate()
+
+    conn = correlation_store_module.open_store(store_path)
+    config_hash = conn.execute("SELECT DISTINCT config_hash FROM correlations").fetchone()[0]
+    conn.close()
+
+    out_path = tmp_path / "store.parquet"
+    cli.main(["export-store", "--out", str(out_path), "--config-hash", config_hash])
+
+    exported = pd.read_parquet(out_path)
+    assert set(exported["config_hash"]) == {config_hash}

@@ -7,6 +7,7 @@ from faostat_corr.storage.correlation_store import (
     clear_config,
     compute_config_hash,
     correlates_of,
+    export_store_to_parquet,
     has_config,
     leaderboard,
     list_configs,
@@ -438,3 +439,44 @@ def test_compute_config_hash_distinguishes_aggregate_and_coverage_settings():
     assert baseline_hash != different_aggregates_hash
     assert baseline_hash != different_coverage_hash
     assert different_aggregates_hash != different_coverage_hash
+
+
+# --- export_store_to_parquet (review item B7) -------------------------------
+
+
+def test_export_store_to_parquet_writes_all_rows_by_default(tmp_path):
+    conn = _store_with_two_configs(tmp_path)
+    out_path = tmp_path / "export" / "store.parquet"
+
+    count = export_store_to_parquet(conn, out_path)
+
+    assert count == 2
+    assert out_path.exists()
+    exported = pd.read_parquet(out_path)
+    assert len(exported) == 2
+    assert set(exported["config_hash"]) == {"aggincluded", "aggexcluded"}
+
+
+def test_export_store_to_parquet_filters_by_config_hash(tmp_path):
+    conn = _store_with_two_configs(tmp_path)
+    out_path = tmp_path / "store.parquet"
+
+    count = export_store_to_parquet(conn, out_path, config_hash="aggexcluded")
+
+    assert count == 1
+    exported = pd.read_parquet(out_path)
+    assert list(exported["config_hash"]) == ["aggexcluded"]
+    assert exported.iloc[0]["n"] == 10581
+
+
+def test_export_store_to_parquet_creates_missing_parent_directories(tmp_path):
+    conn = open_store(tmp_path / "corr.duckdb")
+    write_topk_block(
+        conn, _sample_block(), method="pearson", transform="growth", config_hash="h1",
+        exclude_aggregates=True, min_variable_coverage=0.0,
+    )
+    out_path = tmp_path / "a" / "b" / "c" / "store.parquet"
+
+    export_store_to_parquet(conn, out_path)
+
+    assert out_path.exists()

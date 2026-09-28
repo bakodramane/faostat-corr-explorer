@@ -5,6 +5,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 
 from faostat_corr.access.auth import AuthManager
 from faostat_corr.access.catalogue import get_codes
@@ -34,6 +35,7 @@ from faostat_corr.storage.correlation_store import (
     CORR_STORE_PATH,
     clear_config,
     compute_config_hash,
+    export_store_to_parquet,
     get_config_data_vintage,
     has_config,
     open_store,
@@ -329,6 +331,16 @@ def correlate(
     )
 
 
+def export_store(out: str, config_hash: str | None = None) -> None:
+    """Write the correlation store - optionally narrowed to one
+    `--config-hash` - to a parquet file at `out` (review item B7), for
+    analysis outside the app entirely; see docs/r_example.R for reading it
+    from R with the `arrow` package."""
+    conn = open_store()
+    count = export_store_to_parquet(conn, Path(out), config_hash=config_hash)
+    logger.info("Wrote %d correlation row(s) to %s%s", count, out, f" (config_hash={config_hash})" if config_hash else "")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="faostat-corr", description="FAOSTAT correlation explorer CLI"
@@ -473,6 +485,20 @@ def main(argv: list[str] | None = None) -> None:
         "data isn't wired up yet; this is the interim way to scope by area.",
     )
 
+    export_store_parser = subparsers.add_parser(
+        "export-store",
+        help="Write the correlation store to a parquet file, for analysis "
+        "outside the app (e.g. from R - see docs/r_example.R).",
+    )
+    export_store_parser.add_argument(
+        "--out", required=True, help="Destination parquet file path."
+    )
+    export_store_parser.add_argument(
+        "--config-hash",
+        default=None,
+        help="Export only this configuration's rows (default: the whole store).",
+    )
+
     args = parser.parse_args(argv)
     if args.command == "build":
         build(
@@ -504,6 +530,8 @@ def main(argv: list[str] | None = None) -> None:
             year_to=args.year_to,
             area_codes=read_area_codes_csv(args.areas_file) if args.areas_file else None,
         )
+    elif args.command == "export-store":
+        export_store(out=args.out, config_hash=args.config_hash)
 
 
 if __name__ == "__main__":

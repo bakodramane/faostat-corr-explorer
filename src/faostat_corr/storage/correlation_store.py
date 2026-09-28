@@ -391,3 +391,39 @@ def leaderboard(
     )
     params.append(limit)
     return conn.execute(sql, params).fetchdf()
+
+
+def export_store_to_parquet(
+    conn: duckdb.DuckDBPyConnection, out_path: Path, config_hash: str | None = None
+) -> int:
+    """Write the store's correlations table - optionally narrowed to one
+    `config_hash` - to a parquet file at `out_path` (review item B7), for
+    analysis outside the app entirely (e.g. from R via the `arrow` package,
+    docs/r_example.R). Returns the number of rows written.
+
+    Uses DuckDB's own `COPY ... TO ... (FORMAT PARQUET)` rather than
+    `fetchdf().to_parquet(...)`, so the export streams through DuckDB
+    without ever materialising the whole table as a pandas DataFrame in
+    this process - the same reason the correlation store is DuckDB in the
+    first place (architecture.md §6.2) for a table that can run to
+    millions of rows. `out_path`'s parent directory is created if needed;
+    the path is escaped for DuckDB's SQL string literal (COPY's destination
+    can't be a bound parameter), not shell-escaped, since this never goes
+    through a shell.
+    """
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    escaped_path = str(out_path).replace("'", "''")
+    if config_hash is not None:
+        count = conn.execute(
+            f"SELECT COUNT(*) FROM {TABLE_NAME} WHERE config_hash = ?", [config_hash]
+        ).fetchone()[0]
+        conn.execute(
+            f"COPY (SELECT * FROM {TABLE_NAME} WHERE config_hash = ?) "
+            f"TO '{escaped_path}' (FORMAT PARQUET)",
+            [config_hash],
+        )
+    else:
+        count = conn.execute(f"SELECT COUNT(*) FROM {TABLE_NAME}").fetchone()[0]
+        conn.execute(f"COPY (SELECT * FROM {TABLE_NAME}) TO '{escaped_path}' (FORMAT PARQUET)")
+    return int(count)
