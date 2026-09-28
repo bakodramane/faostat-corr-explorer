@@ -101,7 +101,29 @@ Some of the strongest pairs in a leaderboard are related by construction rather 
 
 ### 3.7 Data vintage and build provenance (v0.2.0, review item C)
 
-Every build records, alongside its `config_hash`, which pull of each in-scope domain (`pulled_at` from the cache manifest) it was computed from, the installed package version, and a build timestamp. `config_hash` alone answers "has this exact configuration been built", but not "was it built from the data that is in the cache *now*" - after an incremental `refresh` moves a domain's manifest entry on, a configuration that still matches on scope/transform/method/thresholds would otherwise keep serving the old build indefinitely, since nothing about the hash changed. `cli.correlate` compares a stored configuration's recorded vintage against the current manifest before trusting a hash match, and rebuilds automatically when the cache has moved on, without requiring `--force`. The leaderboard shows a configuration's build time and warns when its recorded vintage no longer matches the current cache, for the same reason surfaced in the CLI.
+Every build records, alongside its `config_hash`, which pull of each in-scope domain (`pulled_at` from the cache manifest) it was computed from, the installed package version, a build timestamp, and (v0.3.0, review item B6) the `mechanical` setting it ran with. `config_hash` alone answers "has this exact configuration been built", but not "was it built from the data that is in the cache *now*" - after an incremental `refresh` moves a domain's manifest entry on, a configuration that still matches on scope/transform/method/thresholds would otherwise keep serving the old build indefinitely, since nothing about the hash changed. `cli.correlate` compares a stored configuration's recorded vintage against the current manifest before trusting a hash match, and rebuilds automatically when the cache has moved on, without requiring `--force`. The leaderboard shows a configuration's build time and warns when its recorded vintage no longer matches the current cache, for the same reason surfaced in the CLI. `mechanical` (`exclude`/`tag`) has been part of `config_hash` since v0.2.0 but was not itself a stored column until v0.3.0 - without it, a build's own mechanical-pair setting could not be recovered from a `config_hash` alone (short of re-hashing every combination), which the export's `About` sheet needs to state plainly (§8).
+
+### 3.8 Overlap diagnostics and uncertainty (v0.3.0, review item A5)
+
+`r` and `n` alone can hide that a coefficient rests on a handful of countries reporting many years each, rather than a broad cross-section - a materially weaker basis for a pooled correlation even at a respectable `n`. For each candidate in the explorer's ranked list, `engine.correlate.one_vs_all_ranked` additionally computes:
+
+- `n_areas`/`n_years` - the distinct countries/years within the pair's shared overlap. Computed via an indicator-matrix product rather than a loop: form the overlap mask (target present AND candidate present, observations × candidates), left-multiply by an areas × observations (or years × observations) 0/1 indicator matrix to get area-by-candidate (or year-by-candidate) presence counts, then count each column's non-zero entries.
+- `year_min`/`year_max` - the overlap's calendar extent.
+- A 95% confidence interval for `r`, via the Fisher z-transform with `n_eff = n_areas` (`engine.significance.fisher_z_interval`) - deliberately the more conservative of `n_areas`/`n`, since FAOSTAT cells cluster by country rather than behaving as independent draws. Left blank where `n_eff <= 3` (the z-transform's standard error is undefined at `n_eff <= 3`, and any interval below that is too wide to be informative regardless).
+- A Benjamini-Hochberg flag at 5% false discovery rate (`engine.significance.benjamini_hochberg_flags`) across the p-values of every candidate shown in the same ranked list - a screening aid for the multiple-testing problem inherent in ranking many simultaneous candidates, not a confirmatory per-pair test.
+
+Both the CI and the BH procedure are implemented against Python's standard library (`math.erf` for the normal CDF) rather than scipy, matching the rest of the engine's zero-scipy-dependency stance (§3.2's Spearman note; §7).
+
+### 3.9 Gap-coverage score (v0.3.0, review item B1)
+
+A strong correlate is only useful for imputation if it is actually populated where the target is missing. `engine.coverage.gap_coverage` measures this directly, on the *raw, untransformed* presence pattern (an imputer needs the candidate's actual level, not whatever a transform happens to leave non-NaN at a given cell):
+
+- `target_missing_n` - cells where the target is missing, restricted to the target's own eligible scope: countries where it has at least one observation, and years from its own first reported year to the cache's last year. A country the target never reports for, or a year before it starts, is not a "gap" - it was never in scope for the target to begin with.
+- `gap_fill_n`/`gap_fill_share` - of those eligible missing cells, how many/what share the candidate is present for.
+- `gap_fill_recent_share` - the same share restricted to the most recent five years of the grid, since a predictor's *current* coverage often matters more for imputation than its coverage decades ago.
+- `imputation_score = |r| × gap_fill_share` - a heuristic ranking aid combining strength of relationship with practical usability as a predictor, not a validated score.
+
+Shown as four sortable columns in the explorer, alongside `r`/`n` and the diagnostics from §3.8, and included in every export (§8).
 
 ---
 
@@ -221,7 +243,7 @@ flowchart TB
 Reshapes long data to the wide observation matrix, applies aggregate-area and coverage filters, then applies the selected transform, optional winsorisation (§3.1), and standardisation.
 
 ### 6.4 Correlation engine
-Implements §4.2 for Pearson and Spearman, the one-vs-all fast path for the explorer, and the blocked top-K builder for the leaderboard, which also classifies and (by default) excludes pairs related by definition (§3.6). Results are keyed by a hash of `(scope, transform, method, winsorisation limit, mechanical-pair setting, thresholds)` so a given configuration is computed once and cached; each build additionally records the data vintage it was computed from (§3.7), checked separately from the hash before a cache hit is trusted.
+Implements §4.2 for Pearson and Spearman, the one-vs-all fast path for the explorer, and the blocked top-K builder for the leaderboard, which also classifies and (by default) excludes pairs related by definition (§3.6). Results are keyed by a hash of `(scope, transform, method, winsorisation limit, mechanical-pair setting, thresholds)` so a given configuration is computed once and cached; each build additionally records the data vintage and mechanical setting it was computed from (§3.7), checked separately from the hash before a cache hit is trusted. The one-vs-all path also computes overlap diagnostics, uncertainty (§3.8), and gap-coverage (§3.9) for the explorer's ranked list.
 
 ### 6.5 Application layer
 See §8.
@@ -244,10 +266,10 @@ A CLI that runs a full build (ingest → matrix → correlate → persist) and i
 ## 8. Dashboard specification
 
 - **Leaderboard** — sortable, filterable table of top variable pairs, scoped to one stored build configuration at a time (transform/method/thresholds are fixed by that choice, not offered as separate filters that could contradict it). Filters: source domain, target domain, `min_overlap`, hide pairs related by definition (§3.6). Each row shows both labels, `r`, `n`, both domains, and the pair's relationship class. Clicking a pair opens a scatter of the two transformed series (and, for a Spearman-method row, the exact Spearman alongside the stored approximation, §3.2). The page also shows the active configuration's build time and warns when its recorded data vintage no longer matches the current cache (§3.7).
-- **Correlate-against-one** — cross-domain (v0.2.0, review item B2): a sidebar multiselect of cached domains (defaulting to QCL when present) sets the scope, with domain/element/item-search filters above a searchable variable picker whose options and ranked-list labels carry the domain code, e.g. `[QCL] Production - Wheat (t)`. The ranked list shows `r`, `n`, and relationship class, with a "hide pairs related by definition" toggle. Selecting a correlate opens a scatter of the two transformed series (with the exact-Spearman comparison for a Spearman-method result) and a country selector with a time-series overlay of the target and predictor in raw levels, each indexed to 100 at that country's first shared year. This is the core imputation-support view.
+- **Correlate-against-one** — cross-domain (v0.3.0, review item B2): a sidebar multiselect of cached domains (defaulting to QCL when present) sets the scope, with domain/element/item-search filters above a searchable variable picker whose options and ranked-list labels carry the domain code, e.g. `[QCL] Production - Wheat (t)`. The ranked list shows `r`, `n`, and relationship class, a "hide pairs related by definition" toggle, overlap diagnostics and uncertainty (v0.3.0, review item A5: `n_areas`/`n_years`/`year_min`/`year_max`, a 95% CI for `r` from the Fisher z-transform, and a Benjamini-Hochberg flag at 5% FDR — §3.8), and a gap-coverage score for imputation (v0.3.0, review item B1: `target_missing_n`/`gap_fill_n`/`gap_fill_share`/`gap_fill_recent_share`/`imputation_score` — §3.9). Selecting a correlate opens a scatter of the two transformed series (with the exact-Spearman comparison for a Spearman-method result) and a country selector with a time-series overlay of the target and predictor in raw levels, each indexed to 100 at that country's first shared year. This is the core imputation-support view.
 - **Within-domain heatmap** — a correlation heatmap for a single chosen domain.
 - **Configuration panel** — transform, method, winsorisation limit, thresholds, aggregate-area toggle; changing these recomputes from cache where available.
-- **Export** — CSV and Excel of any visible table, with timestamped filenames.
+- **Export** — CSV and Excel on every page (v0.3.0, review item B6), self-describing: each variable's FAOSTAT codes and unit alongside its display label, every diagnostic column shown on screen, the full active configuration (transform, method, winsorisation, aggregates, coverage, min_overlap, and — where applicable — domain scope and the mechanical-pair filter), the data vintage per domain, the package version, and a generation timestamp, with timestamped filenames. The Excel export adds a second `About` sheet listing the configuration and a short note on reading each column.
 
 ---
 
@@ -271,7 +293,8 @@ faostat-corr-explorer/
 │   ├── access/         # auth, catalogue, fetcher (API + bulk)
 │   ├── storage/        # cache, registry, correlation store
 │   ├── transform/      # wide matrix, filters, transforms
-│   ├── engine/         # masked correlation, one-vs-all, top-K
+│   ├── engine/         # masked correlation, one-vs-all, top-K, relationships,
+│   │                   # significance (CI/BH), coverage
 │   ├── app/            # Streamlit dashboard
 │   └── cli.py          # build + refresh entry points
 ├── tests/
