@@ -6,7 +6,13 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from faostat_corr.app.export import timestamped_filename, to_csv_bytes, to_excel_bytes
+from faostat_corr.app.export import (
+    build_about_sheet,
+    package_version,
+    timestamped_filename,
+    to_csv_bytes,
+    to_excel_bytes,
+)
 from faostat_corr.app.plotting import (
     exact_spearman,
     indexed_time_series,
@@ -36,6 +42,9 @@ METHODS = ("pearson", "spearman")
 STALE_WARNING_HOURS = 24.0
 ANY_DOMAIN = "(any)"
 ANY_ELEMENT = "(all elements)"
+# Read once at import time (review item B6): the installed package doesn't
+# change mid-session, so there's no reason to re-read it on every rerun.
+export_package_version = package_version()
 
 st.set_page_config(page_title="FAOSTAT Correlation Explorer", layout="wide")
 st.title("FAOSTAT Correlation Explorer")
@@ -348,18 +357,53 @@ if target is not None:
         "for how to read a coefficient (transform, n, and the limits of pooled correlation)."
     )
 
-    # Export the ranked list currently in view, self-describing with the
-    # page's active configuration attached to every row - this list has no
-    # stored per-row provenance of its own (it's computed live, not read
-    # from the correlation store), so the whole page's active settings are
-    # what make an exported copy reproducible later.
-    export_df = ranked[[*display_columns, "p_value"]].copy()
+    # Export the ranked list currently in view, self-describing with codes
+    # (not just display labels), the full active configuration, and
+    # generation provenance attached to every row (review item B6) - this
+    # list has no stored per-row provenance of its own (it's computed live,
+    # not read from the correlation store), so this is what makes an
+    # exported copy reproducible without the app open alongside it.
+    code_columns = ["variable_id", "domain_code", "element_code", "item_code", "element", "item", "unit"]
+    codes_by_variable = registry.set_index("variable_id")[code_columns[1:]]
+    export_df = ranked[[*display_columns, "p_value", "variable_id"]].join(
+        codes_by_variable, on="variable_id"
+    )
     export_df["target"] = labels_lookup.get(target, str(target))
-    export_df["transform"] = transform
-    export_df["method"] = method
-    export_df["winsorize"] = winsorize
-    export_df["exclude_aggregates"] = exclude_aggregates
-    export_df["min_variable_coverage"] = min_variable_coverage
+    export_df["target_variable_id"] = str(target)
+    export_df["generated_at"] = datetime.now(timezone.utc).isoformat()
+    export_df["package_version"] = export_package_version
+
+    config = {
+        "generated_at": export_df["generated_at"].iloc[0] if len(export_df) else None,
+        "package_version": export_package_version,
+        "target": labels_lookup.get(target, str(target)),
+        "domains (scope)": domains,
+        "transform": transform,
+        "method": method,
+        "winsorize": winsorize,
+        "exclude_aggregates": exclude_aggregates,
+        "min_variable_coverage": min_variable_coverage,
+        "min_overlap": int(min_overlap),
+        "hide_mechanical": hide_mechanical,
+        "data_vintage (domain: cache pulled_at)": ", ".join(
+            f"{d}={(domain_manifest_entry(d) or {}).get('pulled_at', 'unknown')}" for d in domains
+        ),
+    }
+    column_notes = {
+        "r": "Pearson or Spearman coefficient (method) under the active transform.",
+        "n": "Shared (area, year) cells the coefficient rests on.",
+        "n_areas / n_years": "Distinct countries/years in that overlap - a more conservative signal than n alone.",
+        "year_min / year_max": "Earliest/latest year in the overlap.",
+        "ci_lower / ci_upper": "95% CI for r (Fisher z-transform, n_eff=n_areas); blank where n_areas<=3.",
+        "bh_significant": "Benjamini-Hochberg flag at 5% FDR across this list - a screening aid, not a confirmatory result.",
+        "target_missing_n": "Eligible cells (this target's own countries/years) where the target is missing.",
+        "gap_fill_n / gap_fill_share": "Of those, how many/what share this candidate is present for.",
+        "gap_fill_recent_share": "The same share over the cache's most recent 5 years.",
+        "imputation_score": "|r| x gap_fill_share - a heuristic ranking aid, not a validated score.",
+        "relationship": "Whether this pair is related by definition (identity/same_item/derived_domain/none).",
+    }
+    about = build_about_sheet(config, column_notes)
+
     csv_col, xlsx_col = st.columns(2)
     csv_col.download_button(
         "Download CSV",
@@ -369,7 +413,7 @@ if target is not None:
     )
     xlsx_col.download_button(
         "Download Excel",
-        data=to_excel_bytes(export_df),
+        data=to_excel_bytes(export_df, about=about),
         file_name=timestamped_filename("correlates_of_one", "xlsx"),
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )

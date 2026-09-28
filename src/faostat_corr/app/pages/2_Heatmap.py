@@ -1,8 +1,17 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pandas as pd
 import streamlit as st
 
+from faostat_corr.app.export import (
+    build_about_sheet,
+    package_version,
+    timestamped_filename,
+    to_csv_bytes,
+    to_excel_bytes,
+)
 from faostat_corr.app.plotting import (
     DEFAULT_HEATMAP_VARIABLE_CAP,
     cap_variables_for_heatmap,
@@ -11,7 +20,7 @@ from faostat_corr.app.plotting import (
 )
 from faostat_corr.app.rebuild import rebuild_transformed_matrix
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, masked_pearson
-from faostat_corr.storage.cache import list_cached_domains, load_raw_multi
+from faostat_corr.storage.cache import domain_manifest_entry, list_cached_domains, load_raw_multi
 from faostat_corr.storage.registry import build_variable_registry
 from faostat_corr.transform.filters import DEFAULT_MIN_VARIABLE_COVERAGE
 from faostat_corr.transform.standardize import standardize_columns
@@ -19,6 +28,7 @@ from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORM
 
 ANY_ELEMENT = "(all elements)"
 METHODS = ("pearson", "spearman")
+export_package_version = package_version()
 
 st.set_page_config(page_title="Heatmap - FAOSTAT Correlation Explorer", layout="wide")
 st.title("Within-domain heatmap")
@@ -198,4 +208,59 @@ st.dataframe(
     pairs_df[["label_a", "label_b", "r", "n"]],
     width="stretch",
     hide_index=True,
+)
+
+# Export the pairs table currently in view, with each side's FAOSTAT codes
+# and unit (not just the display label) and this run's full configuration
+# (review item B6) - this page has no correlation-store row to carry its own
+# provenance (it's computed live, like Home.py's ranked list), so this is
+# what makes an exported copy reproducible without the app open alongside it.
+code_columns = ["element_code", "item_code", "element", "item", "unit"]
+codes_by_variable = registry.set_index("variable_id")[code_columns]
+export_df = (
+    pairs_df[["label_a", "label_b", "r", "n", "var_a", "var_b"]]
+    .join(codes_by_variable.add_suffix("_a"), on="var_a")
+    .join(codes_by_variable.add_suffix("_b"), on="var_b")
+    .drop(columns=["var_a", "var_b"])
+)
+export_df["domain"] = domain
+export_df["generated_at"] = datetime.now(timezone.utc).isoformat()
+export_df["package_version"] = export_package_version
+
+config = {
+    "generated_at": export_df["generated_at"].iloc[0] if len(export_df) else None,
+    "package_version": export_package_version,
+    "domain": domain,
+    "transform": transform,
+    "method": method,
+    "winsorize": winsorize,
+    "exclude_aggregates": exclude_aggregates,
+    "min_variable_coverage": min_variable_coverage,
+    "min_overlap": int(min_overlap),
+    "element filter": element_choice,
+    "max_variables (heatmap cap)": int(max_variables),
+    "data_vintage (cache pulled_at)": (domain_manifest_entry(domain) or {}).get(
+        "pulled_at", "unknown"
+    ),
+}
+column_notes = {
+    "r": "Pearson or Spearman coefficient (method) under the active transform.",
+    "n": "Shared (area, year) cells the coefficient rests on.",
+    "element_code_a / item_code_a / unit_a": "FAOSTAT codes and unit for the first variable (label_a).",
+    "element_code_b / item_code_b / unit_b": "FAOSTAT codes and unit for the second variable (label_b).",
+}
+about = build_about_sheet(config, column_notes)
+
+csv_col, xlsx_col = st.columns(2)
+csv_col.download_button(
+    "Download CSV",
+    data=to_csv_bytes(export_df),
+    file_name=timestamped_filename("heatmap_pairs", "csv"),
+    mime="text/csv",
+)
+xlsx_col.download_button(
+    "Download Excel",
+    data=to_excel_bytes(export_df, about=about),
+    file_name=timestamped_filename("heatmap_pairs", "xlsx"),
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 )

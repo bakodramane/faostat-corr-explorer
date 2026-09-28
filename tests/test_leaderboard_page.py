@@ -1,0 +1,277 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+import pytest
+import streamlit as st
+
+streamlit_testing = pytest.importorskip("streamlit.testing.v1")
+AppTest = streamlit_testing.AppTest
+
+import faostat_corr.app.export as export_module  # noqa: E402
+import faostat_corr.storage.correlation_store as correlation_store_module  # noqa: E402
+from faostat_corr.storage.cache import save_area_registry, save_raw  # noqa: E402
+from faostat_corr.storage.correlation_store import write_topk_block  # noqa: E402
+from faostat_corr.storage.registry import build_area_registry  # noqa: E402
+
+LEADERBOARD_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src"
+    / "faostat_corr"
+    / "app"
+    / "pages"
+    / "1_Leaderboard.py"
+)
+
+RAW_COLUMNS = [
+    "Domain Code",
+    "Domain",
+    "Area Code",
+    "Area",
+    "Element Code",
+    "Element",
+    "Item Code",
+    "Item",
+    "Year Code",
+    "Year",
+    "Unit",
+    "Value",
+]
+
+_AREAS = [("2", "Afghanistan"), ("3", "Albania")]
+_YEARS = range(2015, 2021)
+
+
+def _qcl_raw() -> pd.DataFrame:
+    rows = []
+    for area_code, area_label in _AREAS:
+        for i, year in enumerate(_YEARS):
+            rows.append(
+                [
+                    "QCL", "Crops and livestock products", area_code, area_label,
+                    "5510", "Production", "15", "Wheat", str(year), year, "t",
+                    100.0 + i * 10,
+                ]
+            )
+            rows.append(
+                [
+                    "QCL", "Crops and livestock products", area_code, area_label,
+                    "5312", "Area harvested", "15", "Wheat", str(year), year, "ha",
+                    50.0 + i * 7,
+                ]
+            )
+    return pd.DataFrame(rows, columns=RAW_COLUMNS)
+
+
+def _rl_raw() -> pd.DataFrame:
+    """A second domain, sharing item code "15" ("Wheat") with QCL - a
+    genuine same_item pair (review A4) - to exercise the export's
+    per-side, per-domain code/unit merge (`_merge_variable_details`) across
+    two different domains at once, which a single-domain fixture can't."""
+    rows = []
+    for area_code, area_label in _AREAS:
+        for i, year in enumerate(_YEARS):
+            rows.append(
+                [
+                    "RL", "Land, Inputs and Sustainability", area_code, area_label,
+                    "5110", "Land area", "15", "Wheat", str(year), year, "ha",
+                    500.0 + i * 3,
+                ]
+            )
+    return pd.DataFrame(rows, columns=RAW_COLUMNS)
+
+
+def _area_codes() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "code": [code for code, _ in _AREAS],
+            "label": [label for _, label in _AREAS],
+            "aggregate_type": ["0"] * len(_AREAS),
+        }
+    )
+
+
+def _patch_data_dir(monkeypatch, tmp_path):
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr("faostat_corr.storage.cache.DATA_DIR", data_dir)
+    monkeypatch.setattr("faostat_corr.storage.cache.RAW_DIR", data_dir / "raw")
+    monkeypatch.setattr("faostat_corr.storage.cache.REGISTRY_DIR", data_dir / "registry")
+    monkeypatch.setattr("faostat_corr.storage.cache.MANIFEST_PATH", data_dir / "manifest.json")
+    return data_dir
+
+
+def _patch_correlation_store(monkeypatch, tmp_path):
+    """See tests/test_session_state.py's helper of the same name: the page's
+    open_store() default argument is bound at import time, so patching
+    storage.cache.DATA_DIR alone can't redirect it - patching open_store
+    itself works because the page re-imports it on every AppTest .run().
+
+    Also clears st.cache_data/st.cache_resource (as test_home_page.py's
+    _patch_data_dir does): _store() is cache_resource'd with no arguments,
+    so a second test in this file would otherwise get back the *first*
+    test's cached DuckDB connection - to its own tmp_path's now-stale
+    store - regardless of this monkeypatch, since cache_resource never
+    re-calls a zero-argument function once it has a cached result."""
+    store_path = tmp_path / "correlations.duckdb"
+    real_open_store = correlation_store_module.open_store
+
+    def _open_store(path=None):
+        return real_open_store(store_path)
+
+    monkeypatch.setattr(correlation_store_module, "open_store", _open_store)
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    return store_path
+
+
+def _capture_export_df(monkeypatch) -> dict:
+    """Patches export.to_csv_bytes (same re-import-on-every-run mechanism as
+    _patch_correlation_store above) to record the exact DataFrame the page
+    hands it, then delegate to the real implementation - since AppTest's
+    Dataframe element is read-only (no way to simulate clicking a row) and a
+    download_button's `data=` bytes aren't inspectable through AppTest
+    either, this is the only way to verify the export section's own output
+    (in particular `_merge_variable_details`'s per-side code/unit columns)
+    rather than only that the page runs without raising."""
+    captured: dict = {}
+    real_to_csv_bytes = export_module.to_csv_bytes
+
+    def _capturing_to_csv_bytes(df):
+        captured["export_df"] = df.copy()
+        return real_to_csv_bytes(df)
+
+    monkeypatch.setattr(export_module, "to_csv_bytes", _capturing_to_csv_bytes)
+    return captured
+
+
+def test_leaderboard_export_wired_with_full_provenance_and_no_exception(monkeypatch, tmp_path):
+    """review item B6, integration check: a config carrying full build
+    provenance (data_vintage/package_version/built_at/winsorize, all set -
+    the opposite case from test_session_state.py's legacy-NaN config) must
+    flow through the export section's About-sheet construction (config
+    dict, data_vintage JSON parsing) without error."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    _patch_correlation_store(monkeypatch, tmp_path)
+    captured = _capture_export_df(monkeypatch)
+
+    save_raw("QCL", _qcl_raw(), source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    conn = correlation_store_module.open_store()
+    block = pd.DataFrame(
+        {
+            "var_a": [("QCL", "5510", "15")],
+            "var_b": [("QCL", "5312", "15")],
+            "r": [0.9],
+            "n": [30],
+            # "none": this test is about the About-sheet/provenance plumbing,
+            # not relationship classification - "identity" or "same_item"
+            # would be hidden by the "Hide pairs related by definition"
+            # checkbox, which defaults to on.
+            "relationship": ["none"],
+        }
+    )
+    write_topk_block(
+        conn,
+        block,
+        method="pearson",
+        transform="growth",
+        config_hash="fullhash",
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        winsorize=0.01,
+        data_vintage='{"QCL": "2024-01-01T00:00:00Z"}',
+        package_version="9.9.9",
+        built_at="2024-01-01T00:00:00Z",
+    )
+
+    at = AppTest.from_file(str(LEADERBOARD_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+
+    assert "Built **2024-01-01T00:00:00Z**" in " ".join(c.value for c in at.caption)
+
+    board = at.dataframe[0].value
+    assert len(board) == 1
+
+    export_df = captured["export_df"]
+    assert export_df.iloc[0]["config_hash"] == "fullhash"
+    assert export_df.iloc[0]["element_code_a"] == "5510"
+    assert export_df.iloc[0]["item_a"] == "Wheat"
+    assert export_df.iloc[0]["unit_a"] == "t"
+    assert export_df.iloc[0]["element_code_b"] == "5312"
+    assert export_df.iloc[0]["item_b"] == "Wheat"
+    assert export_df.iloc[0]["unit_b"] == "ha"
+
+
+def test_leaderboard_export_merges_codes_across_two_domains_without_desyncing_rows(
+    monkeypatch, tmp_path
+):
+    """review item B6, integration check: with no domain filter applied,
+    `board` spans two different domains on each side of a pair at once -
+    `_merge_variable_details` must resolve each side against its own
+    domain's registry via a per-domain groupby, and the concat that attaches
+    the merged code/unit columns back onto `board` must not mix up which
+    row gets which side's codes."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    _patch_correlation_store(monkeypatch, tmp_path)
+    captured = _capture_export_df(monkeypatch)
+
+    save_raw("QCL", _qcl_raw(), source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+    save_raw("RL", _rl_raw(), source="api")
+    save_area_registry("RL", build_area_registry(_area_codes()))
+
+    conn = correlation_store_module.open_store()
+    block = pd.DataFrame(
+        {
+            "var_a": [("QCL", "5510", "15"), ("QCL", "5312", "15")],
+            "var_b": [("RL", "5110", "15"), ("RL", "5110", "15")],
+            "r": [0.8, 0.6],
+            "n": [30, 30],
+            "relationship": ["same_item", "same_item"],
+        }
+    )
+    write_topk_block(
+        conn,
+        block,
+        method="pearson",
+        transform="growth",
+        config_hash="crosshash",
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+    )
+
+    at = AppTest.from_file(str(LEADERBOARD_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+
+    # Both rows are same_item pairs (review A4), hidden by default - switched
+    # off since this test is about row alignment, not mechanical filtering.
+    hide_checkbox = next(
+        cb for cb in at.sidebar.checkbox if "related by definition" in cb.label
+    )
+    hide_checkbox.set_value(False).run(timeout=30)
+    assert not at.exception
+
+    board = at.dataframe[0].value
+    assert len(board) == 2
+    assert set(board["domain_a"]) == {"QCL"}
+    assert set(board["domain_b"]) == {"RL"}
+    # Sorted by |r| desc (the page's default): Production (r=0.8) first,
+    # Area harvested (r=0.6) second.
+    assert "Production" in board.iloc[0]["label_a"]
+    assert "Area harvested" in board.iloc[1]["label_a"]
+
+    # The proof that _merge_variable_details resolved each row's *own* side
+    # correctly, not a shifted or swapped one: row 0 (Production) must carry
+    # Production's own element code and unit (t), row 1 (Area harvested)
+    # its own (ha) - both against var_b's shared RL "Land area" side.
+    export_df = captured["export_df"]
+    assert list(export_df["element_code_a"]) == ["5510", "5312"]
+    assert list(export_df["unit_a"]) == ["t", "ha"]
+    assert (export_df["element_code_b"] == "5110").all()
+    assert (export_df["unit_b"] == "ha").all()
+    assert (export_df["item_a"] == "Wheat").all()
+    assert (export_df["item_b"] == "Wheat").all()

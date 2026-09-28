@@ -4,10 +4,12 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+import streamlit as st
 
 streamlit_testing = pytest.importorskip("streamlit.testing.v1")
 AppTest = streamlit_testing.AppTest
 
+import faostat_corr.app.export as export_module  # noqa: E402
 from faostat_corr.storage.cache import save_area_registry, save_raw  # noqa: E402
 from faostat_corr.storage.registry import build_area_registry  # noqa: E402
 
@@ -84,7 +86,29 @@ def _patch_data_dir(monkeypatch, tmp_path):
     monkeypatch.setattr("faostat_corr.storage.cache.RAW_DIR", data_dir / "raw")
     monkeypatch.setattr("faostat_corr.storage.cache.REGISTRY_DIR", data_dir / "registry")
     monkeypatch.setattr("faostat_corr.storage.cache.MANIFEST_PATH", data_dir / "manifest.json")
+    # See tests/test_home_page.py's _patch_data_dir for why: _registry/
+    # _standardized_matrix are cache_data'd on their own arguments, not on
+    # which monkeypatched DATA_DIR is active.
+    st.cache_data.clear()
+    st.cache_resource.clear()
     return data_dir
+
+
+def _capture_export_df(monkeypatch) -> dict:
+    """See tests/test_leaderboard_page.py's helper of the same name: patches
+    export.to_csv_bytes (re-imported fresh into the page's namespace on
+    every AppTest .run()) to record the exact DataFrame handed to it, since
+    neither a download_button's `data=` bytes nor this page's export_df are
+    otherwise inspectable through AppTest."""
+    captured: dict = {}
+    real_to_csv_bytes = export_module.to_csv_bytes
+
+    def _capturing_to_csv_bytes(df):
+        captured["export_df"] = df.copy()
+        return real_to_csv_bytes(df)
+
+    monkeypatch.setattr(export_module, "to_csv_bytes", _capturing_to_csv_bytes)
+    return captured
 
 
 def _seed_cache(monkeypatch, tmp_path):
@@ -153,3 +177,31 @@ def test_heatmap_page_variable_cap_bounds_rendered_pairs(monkeypatch, tmp_path):
     assert "Showing **2** of 3 candidate" in captions
     pairs = at.dataframe[0].value
     assert len(pairs) == 1  # C(2,2) = 1 pair once capped to 2 variables
+
+
+def test_heatmap_page_export_carries_codes_and_unit_for_both_sides(monkeypatch, tmp_path):
+    """review item B6, integration check: the export's per-side element/item
+    code and unit columns (joined from the single-domain registry by
+    variable_id) must match the *correct* side of each pair, not be swapped
+    or misaligned - the same risk test_leaderboard_page.py's equivalent
+    check guards against for the two-domain case."""
+    _seed_cache(monkeypatch, tmp_path)
+    captured = _capture_export_df(monkeypatch)
+
+    at = AppTest.from_file(str(HEATMAP_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+
+    element_select = next(sb for sb in at.selectbox if "Element" in sb.label)
+    element_select.select("Production").run(timeout=30)
+    assert not at.exception
+
+    export_df = captured["export_df"]
+    assert len(export_df) == 3  # C(3,2) Production pairs, matching the table above
+    assert (export_df["element_code_a"] == "5510").all()
+    assert (export_df["element_code_b"] == "5510").all()
+    assert (export_df["unit_a"] == "t").all()
+    assert (export_df["unit_b"] == "t").all()
+    assert set(export_df["item_a"]).issubset({"Wheat", "Maize", "Rice"})
+    assert export_df["domain"].eq("QCL").all()
+    assert export_df["package_version"].notna().all()

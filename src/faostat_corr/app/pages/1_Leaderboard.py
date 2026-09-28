@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 
 import pandas as pd
 import streamlit as st
 
-from faostat_corr.app.export import timestamped_filename, to_csv_bytes, to_excel_bytes
+from faostat_corr.app.export import (
+    build_about_sheet,
+    package_version,
+    timestamped_filename,
+    to_csv_bytes,
+    to_excel_bytes,
+)
 from faostat_corr.app.plotting import exact_spearman, recompute_r_n, scatter_dataframe
 from faostat_corr.app.rebuild import rebuild_pair_series
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP
@@ -15,6 +22,7 @@ from faostat_corr.storage.registry import build_variable_registry
 
 ANY = "(any)"
 R_TOLERANCE = 1e-3
+export_package_version = package_version()
 
 st.set_page_config(page_title="Leaderboard - FAOSTAT Correlation Explorer", layout="wide")
 st.title("Leaderboard")
@@ -79,6 +87,45 @@ def _label_lookup(domain_code: str) -> dict[str, str]:
             registry["element_code"], registry["item_code"], registry["label"]
         )
     }
+
+
+@st.cache_data(show_spinner="Loading variable details...")
+def _variable_details_lookup(domain_code: str) -> pd.DataFrame:
+    """element/item codes, labels and unit for every variable in
+    `domain_code`, indexed by the same "{element_code}:{item_code}" string
+    board's var_a/var_b columns use - so an export can attach each side's
+    codes and unit next to its display label (review item B6) without a
+    second full registry build at export time. Returns an empty frame with
+    the same columns if the domain's cache is missing, matching
+    _label_lookup's empty-dict fallback."""
+    columns = ["element_code", "item_code", "element", "item", "unit"]
+    try:
+        raw = load_raw_multi([domain_code])
+    except FileNotFoundError:
+        return pd.DataFrame(columns=columns)
+    registry = build_variable_registry(raw)
+    details = registry[columns].copy()
+    details.index = [
+        f"{element}:{item}"
+        for element, item in zip(registry["element_code"], registry["item_code"])
+    ]
+    return details
+
+
+def _merge_variable_details(
+    board: pd.DataFrame, domain_column: str, var_column: str, suffix: str
+) -> pd.DataFrame:
+    """`board`'s `var_column` values resolved to element/item codes, labels
+    and unit via `_variable_details_lookup`, grouped by `domain_column`
+    since a leaderboard view with no domain filter can span several domains
+    at once - each needing its own registry lookup. Suffixed (`_a`/`_b`) so
+    the two sides of a pair can sit side by side in the export."""
+    parts = [
+        _variable_details_lookup(domain_code).reindex(group[var_column]).set_axis(group.index)
+        for domain_code, group in board.groupby(domain_column)
+    ]
+    combined = pd.concat(parts).reindex(board.index) if parts else pd.DataFrame(index=board.index)
+    return combined.add_suffix(suffix)
 
 
 @st.cache_data(show_spinner="Loading and transforming the selected pair's series...")
@@ -233,6 +280,14 @@ board["label_a"] = [
 board["label_b"] = [
     _label_lookup(d).get(v, v) for d, v in zip(board["domain_b"], board["var_b"])
 ]
+board = pd.concat(
+    [
+        board,
+        _merge_variable_details(board, "domain_a", "var_a", "_a"),
+        _merge_variable_details(board, "domain_b", "var_b", "_b"),
+    ],
+    axis=1,
+)
 
 st.caption(
     f"{len(board):,} correlate pairs from configuration **{_config_label(active_config)}** - "
@@ -264,11 +319,62 @@ display_columns = [
 
 # Export the exact rows currently in view (this filter's board), with the
 # per-row provenance (transform/method/exclude_aggregates/
-# min_variable_coverage) that scatter reproducibility already depends on -
-# an exported table is then self-describing even though a single leaderboard
-# view can span several different build configurations at once.
-export_columns = display_columns + ["exclude_aggregates", "min_variable_coverage", "winsorize"]
-export_df = board[export_columns]
+# min_variable_coverage) that scatter reproducibility already depends on,
+# each side's FAOSTAT codes and unit (not just the display label), and the
+# active configuration's own build provenance (review item B6) - an exported
+# table is then self-describing even though a single leaderboard view can
+# span several different build configurations at once.
+code_columns = [
+    "element_code_a", "item_code_a", "element_a", "item_a", "unit_a",
+    "element_code_b", "item_code_b", "element_b", "item_b", "unit_b",
+]
+export_columns = display_columns + code_columns + [
+    "exclude_aggregates", "min_variable_coverage", "winsorize", "config_hash",
+]
+export_df = board[export_columns].copy()
+export_df["generated_at"] = datetime.now(timezone.utc).isoformat()
+export_df["package_version"] = export_package_version
+
+built_package_version = active_config.get("package_version")
+data_vintage_raw = active_config.get("data_vintage")
+if pd.isna(data_vintage_raw):
+    data_vintage_display = "unknown (this configuration predates data-vintage tracking)"
+else:
+    data_vintage_display = ", ".join(
+        f"{d}={pulled_at}" for d, pulled_at in sorted(json.loads(data_vintage_raw).items())
+    )
+
+config = {
+    "generated_at": export_df["generated_at"].iloc[0] if len(export_df) else None,
+    "exporting_package_version": export_package_version,
+    "config_hash": config_hash,
+    "transform": active_config["transform"],
+    "method": active_config["method"],
+    "exclude_aggregates": active_config["exclude_aggregates"],
+    "min_variable_coverage": active_config["min_variable_coverage"],
+    "winsorize": active_config["winsorize"],
+    "built_at (this configuration)": built_at if not pd.isna(built_at) else "unknown (predates tracking)",
+    "built_with_package_version": (
+        built_package_version if not pd.isna(built_package_version) else "unknown (predates tracking)"
+    ),
+    "data_vintage (domain: cache pulled_at, at build time)": data_vintage_display,
+    "rows in this configuration": int(active_config["rows"]),
+    "domain_a filter": domain_a,
+    "domain_b filter": domain_b,
+    "min_overlap filter": int(min_overlap),
+    "sort_by": sort_by,
+    "hide_mechanical filter": hide_mechanical,
+    "rows in this export": len(export_df),
+}
+column_notes = {
+    "r": "Pearson or Spearman coefficient (method) under this configuration's transform.",
+    "n": "Shared (area, year) cells the coefficient rests on.",
+    "relationship": "Whether this pair is related by definition (identity/same_item/derived_domain/none).",
+    "element_code_a / item_code_a / unit_a": "FAOSTAT codes and unit for the first variable (label_a).",
+    "element_code_b / item_code_b / unit_b": "FAOSTAT codes and unit for the second variable (label_b).",
+}
+about = build_about_sheet(config, column_notes)
+
 csv_col, xlsx_col = st.columns(2)
 csv_col.download_button(
     "Download CSV",
@@ -278,7 +384,7 @@ csv_col.download_button(
 )
 xlsx_col.download_button(
     "Download Excel",
-    data=to_excel_bytes(export_df),
+    data=to_excel_bytes(export_df, about=about),
     file_name=timestamped_filename("leaderboard", "xlsx"),
     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 )
