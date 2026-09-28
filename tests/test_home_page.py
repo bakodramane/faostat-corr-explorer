@@ -271,6 +271,50 @@ def test_home_page_gap_coverage_columns_wired_end_to_end(monkeypatch, tmp_path):
     assert maize_row["gap_fill_share"] == 0.0
 
 
+def test_home_page_backtest_section_renders_results_for_selected_candidate(monkeypatch, tmp_path):
+    """review item B3, integration check: engine/backtest.py's own unit
+    tests (tests/test_backtest.py) cover the maths; this confirms the
+    "Test as a predictor" section actually wires a selected candidate
+    through to a results table when driven through the real page."""
+    _seed_qcl_only(monkeypatch, tmp_path)
+
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+
+    _select_target_containing(at, "Production - Wheat")
+
+    # Maize production, ("QCL", "5510", "56") in _qcl_raw() - unlike wheat
+    # area harvested, not an identity pair with wheat production (review
+    # A4), so it stays visible under the default "hide mechanical" filter
+    # and needs no extra checkbox toggle here.
+    maize_production = ("QCL", "5510", "56")
+    candidate_multiselect = next(
+        ms for ms in at.multiselect if "Candidates to test" in ms.label
+    )
+    candidate_multiselect.select(maize_production).run(timeout=30)
+    assert not at.exception
+
+    backtest_df = next(
+        df.value for df in at.dataframe if "candidate" in df.value.columns
+    )
+    assert {"candidate", "method", "mae", "mdape", "coverage"}.issubset(backtest_df.columns)
+    assert set(backtest_df["method"]) == {
+        "ratio", "log_linear", "carry_forward", "linear_interpolation",
+    }
+    assert backtest_df["candidate"].str.contains("Maize").all()
+
+    # Switching to the last-years scheme swaps the scheme-specific baseline.
+    scheme_radio = next(r for r in at.radio if r.label == "Holdout scheme")
+    scheme_radio.set_value("last_years").run(timeout=30)
+    assert not at.exception
+    backtest_df_last_years = next(
+        df.value for df in at.dataframe if "candidate" in df.value.columns
+    )
+    assert "country_trend" in set(backtest_df_last_years["method"])
+    assert "linear_interpolation" not in set(backtest_df_last_years["method"])
+
+
 def test_home_page_cross_domain_loads_both_domains(monkeypatch, tmp_path):
     _seed_qcl_and_rl(monkeypatch, tmp_path)
 

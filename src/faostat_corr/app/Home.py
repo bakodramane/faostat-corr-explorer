@@ -20,6 +20,9 @@ from faostat_corr.app.plotting import (
     scatter_dataframe,
 )
 from faostat_corr.app.rebuild import rebuild_pair_series, rebuild_standardized_matrix
+from faostat_corr.engine.backtest import DEFAULT_SEED as BACKTEST_SEED
+from faostat_corr.engine.backtest import HOLDOUT_SCHEMES as BACKTEST_HOLDOUT_SCHEMES
+from faostat_corr.engine.backtest import run_backtest
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, one_vs_all_ranked
 from faostat_corr.engine.coverage import gap_coverage
 from faostat_corr.engine.relationships import build_relationship_lookup, classify_pair
@@ -417,6 +420,73 @@ if target is not None:
         file_name=timestamped_filename("correlates_of_one", "xlsx"),
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+    # Out-of-sample backtest (review item B3): a simple, transparent
+    # benchmark for whether a candidate could actually stand in for missing
+    # target values - distinct from, and much simpler than, correlation
+    # strength alone. Placed ahead of the row-selection detail panel below
+    # (which can `st.stop()` the script when no row is selected) so it
+    # always renders regardless of whether a row is currently selected.
+    st.subheader("Test as a predictor")
+    st.caption(
+        "A simple, transparent out-of-sample benchmark: how well could each "
+        "candidate actually fill in missing values of the target, on raw "
+        "levels, using a holdout of the target's own observed cells? This "
+        "is a screening aid, not a validation of any specific imputation "
+        "pipeline, and differs from the imputation methods used in FAO's "
+        "production systems."
+    )
+    backtest_candidates = st.multiselect(
+        "Candidates to test (up to 5)",
+        options=list(ranked["variable_id"]),
+        format_func=lambda v: labels_lookup.get(v, str(v)),
+        max_selections=5,
+    )
+    backtest_scheme = st.radio(
+        "Holdout scheme",
+        BACKTEST_HOLDOUT_SCHEMES,
+        format_func=lambda s: (
+            "Random 10% of the target's observed cells"
+            if s == "random"
+            else "Each country's last 3 observed years"
+        ),
+        horizontal=True,
+    )
+    if not backtest_candidates:
+        st.caption("Select up to five candidates above to run the backtest.")
+    else:
+        backtest_tables = []
+        for backtest_candidate in backtest_candidates:
+            candidate_label = labels_lookup.get(backtest_candidate, str(backtest_candidate))
+            if backtest_candidate not in raw.variables:
+                st.warning(
+                    f"{candidate_label} isn't present in the raw cache under the "
+                    "active filters, so it can't be backtested."
+                )
+                continue
+            backtest_result = run_backtest(
+                raw.values[:, raw_target_index],
+                raw.values[:, raw.variables.index(backtest_candidate)],
+                raw.observation_keys,
+                scheme=backtest_scheme,
+                seed=BACKTEST_SEED,
+            )
+            backtest_result.insert(0, "candidate", candidate_label)
+            backtest_tables.append(backtest_result)
+        if backtest_tables:
+            st.dataframe(
+                pd.concat(backtest_tables, ignore_index=True),
+                width="stretch",
+                hide_index=True,
+            )
+            st.caption(
+                "mae: mean absolute error (target's own units). mdape: median "
+                "absolute percentage error. coverage: share of holdout cells the "
+                "method could predict at all. `ratio`/`log_linear` are fitted on "
+                "training cells only; `carry_forward`/`linear_interpolation`/"
+                "`country_trend` are simple baselines that ignore the candidate "
+                "entirely, for comparison."
+            )
 
     # Detail panel (review item B2): a scatter of the selected correlate,
     # plus a country-level time-series overlay in raw levels - the two
