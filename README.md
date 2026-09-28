@@ -2,7 +2,7 @@
 
 A locally run tool that measures how strongly FAOSTAT variables move together, within a single domain and across domains, and presents the results so that a user can find, for any variable, the others most closely related to it. It is built to help FAO staff and analysts identify predictive variables for imputation and modelling, and to explore the structure of the FAOSTAT database.
 
-Version 0.3.0. See [`CHANGELOG.md`](CHANGELOG.md) for what changed since 0.1.0. No coefficients change in 0.3.0 — an existing store keeps working as-is; 0.2.0 did change coefficients, and a store built before it still needs rebuilding (`faostat-corr correlate --force`) to pick that up.
+Version 0.4.0. See [`CHANGELOG.md`](CHANGELOG.md) for what changed since 0.1.0. No coefficients change for an existing build in 0.3.0 or 0.4.0 — an existing store keeps working as-is; 0.2.0 did change coefficients, and a store built before it still needs rebuilding (`faostat-corr correlate --force`) to pick that up.
 
 See [`docs/architecture.md`](docs/architecture.md) for the full design and [`docs/build-prompt.md`](docs/build-prompt.md) for the milestone plan.
 
@@ -33,6 +33,12 @@ The application authenticates with the user's own Developer Portal account, cach
 - A gap-coverage score for imputation: for each candidate, how much of the target's own missing data (by country and year) it's actually present for, overall and in the most recent five years, combined with `r` into a heuristic `imputation_score`.
 - A DuckDB correlation store with fast leaderboard and correlate-against-one queries, tracking the data vintage and mechanical-pair setting each configuration was built from, and warning when a stored build no longer matches the current cache.
 - CSV and Excel export on every page with full provenance attached to every row — each variable's FAOSTAT codes and unit, every diagnostic column shown on screen, the full active configuration, the data vintage, the package version, and a generation timestamp; the Excel export adds a second `About` sheet describing the configuration and the columns.
+- An out-of-sample backtest ("Test as a predictor"): for up to five selected candidates, MAE/MdAPE/coverage against a random or last-years holdout, for two models (per-country ratio and log-linear, each with a pooled fallback) and simple baselines (carry-forward, interpolation, per-country trend) — a transparent benchmark, not FAO's production imputation methodology.
+- Region and year scoping: `--year-from`/`--year-to` and a custom area-code CSV (CLI `--areas-file`, or an upload in the app) narrow the analysis grid in every pipeline. Area-*group* membership (a named region or income group) from FAOSTAT's own data is not yet included — see `CHANGELOG.md`.
+- Residual-based validation: a robust (Theil-Sen) fit on the selected pair flags the 25 country-years with the largest standardised residual, highlighted on the scatter and downloadable for a data-quality review.
+- Per-country correlation spread: for the target and its top 50 candidates, the median/IQR of each country's own correlation and the share sharing the pooled `r`'s sign — a pooled figure can be dominated by a few large countries or hold up unevenly.
+- A candidate lag selector (0–3 years) in the explorer, for a predictor that might lead the target rather than move with it in the same year.
+- `faostat-corr export-store` writes the correlation store to parquet for analysis outside the app; `docs/r_example.R` reads it from R.
 - Resilient data access: item-chunked API retrieval with a bulk-download fallback, a cache manifest, incremental refresh, and offline operation.
 
 ## How it works
@@ -140,13 +146,21 @@ Pass `--domain` more than once for a multi-domain build; it defaults to `QCL` wh
 .venv\Scripts\python.exe -m faostat_corr.cli correlate --domain QCL
 ```
 
-`correlate` defaults to the `logdiff` transform, the `pearson` method, and a winsorisation limit of `0.01` (`--winsorize 0` disables it), and excludes aggregate areas unless `--include-aggregates` is passed. `--mechanical exclude` (the default) drops a pair related by definition from top-K entirely, so an informative pair can take its slot instead; `--mechanical tag` keeps such a pair, ranked as normal, with its class recorded in the store. Results are keyed by a hash of the scope, transform, method, winsorisation limit, mechanical-pair setting, and thresholds (min overlap, min variable coverage, aggregate exclusion, top-K), so re-running the same configuration reads from the store. Each build also records which pull of the cache it used; running `correlate` again after a `refresh` rebuilds automatically once the cache has moved on, without needing `--force`, which remains available to force a rebuild regardless.
+`correlate` defaults to the `logdiff` transform, the `pearson` method, and a winsorisation limit of `0.01` (`--winsorize 0` disables it), and excludes aggregate areas unless `--include-aggregates` is passed. `--mechanical exclude` (the default) drops a pair related by definition from top-K entirely, so an informative pair can take its slot instead; `--mechanical tag` keeps such a pair, ranked as normal, with its class recorded in the store. `--year-from`/`--year-to` and `--areas-file PATH` (a CSV of area codes) narrow the (area, year) grid before anything else. Results are keyed by a hash of the scope, transform, method, winsorisation limit, mechanical-pair setting, year/area scope, and thresholds (min overlap, min variable coverage, aggregate exclusion, top-K), so re-running the same configuration reads from the store. Each build also records which pull of the cache it used; running `correlate` again after a `refresh` rebuilds automatically once the cache has moved on, without needing `--force`, which remains available to force a rebuild regardless.
 
 **Refresh** re-pulls only domains whose cache is older than `--max-age-hours` (default 24), skipping those still fresh:
 
 ```powershell
 .venv\Scripts\python.exe -m faostat_corr.cli refresh --domain QCL
 ```
+
+**Export the correlation store** to parquet, for analysis outside the app (see `docs/r_example.R` for reading it from R):
+
+```powershell
+.venv\Scripts\python.exe -m faostat_corr.cli export-store --out correlations.parquet
+```
+
+`--config-hash HASH` narrows the export to one build configuration; without it, the export can hold several at once (the same store can carry, say, both an aggregates-included and an aggregates-excluded build).
 
 **Launch the dashboard:**
 
@@ -156,7 +170,7 @@ Pass `--domain` more than once for a multi-domain build; it defaults to `QCL` wh
 
 ## The dashboard
 
-The **explorer** page (`Home.py`) ranks the variables most correlated with a chosen target across any combination of cached domains selected in the sidebar, with controls for transform, method, winsorisation, minimum overlap, minimum variable coverage, aggregate inclusion, and hiding pairs related by definition; domain/element/item-search filters narrow the target picker, and each candidate's relationship class, overlap diagnostics (`n_areas`/`n_years`/CI/BH flag), and gap-coverage score (`gap_fill_share`, `imputation_score`) are shown alongside `r` and `n`. Selecting a candidate shows a scatter and a country-level time-series overlay of the target and predictor in raw levels. The **leaderboard** page shows the strongest pairs across the store, filterable by domain and overlap for a chosen build configuration (transform, method, and thresholds are fixed by that configuration, not offered as separate filters that could contradict it), with the same "hide pairs related by definition" toggle, a scatter for any selected pair rebuilt from that row's own stored settings, an exact-Spearman comparison for a Spearman-method pair, and a warning when the selected configuration's data vintage no longer matches the current cache. The **heatmap** page shows a correlation grid for a constrained variable set within one domain. Each page states its active settings, shows `n` alongside `r`, offers CSV and Excel export (the Excel export includes a self-describing `About` sheet), and links to the "Understanding the correlations" section above for how to read a coefficient.
+The **explorer** page (`Home.py`) ranks the variables most correlated with a chosen target across any combination of cached domains selected in the sidebar, with controls for transform, method, winsorisation, minimum overlap, minimum variable coverage, aggregate inclusion, year/area scope, a candidate lag (0-3 years), and hiding pairs related by definition; domain/element/item-search filters narrow the target picker, and each candidate's relationship class, overlap diagnostics (`n_areas`/`n_years`/CI/BH flag), gap-coverage score (`gap_fill_share`, `imputation_score`), and per-country correlation spread (`median_r`/`iqr_r`/`same_sign_share`, top 50 candidates) are shown alongside `r` and `n`. Selecting a candidate shows a scatter (with the 25 largest robust-fit residuals highlighted and downloadable for data review) and a country-level time-series overlay of the target and predictor in raw levels, plus a "Test as a predictor" out-of-sample backtest section for up to five selected candidates. The **leaderboard** page shows the strongest pairs across the store, filterable by domain and overlap for a chosen build configuration (transform, method, and thresholds are fixed by that configuration, not offered as separate filters that could contradict it), with the same "hide pairs related by definition" toggle, a scatter for any selected pair rebuilt from that row's own stored settings, an exact-Spearman comparison for a Spearman-method pair, and a warning when the selected configuration's data vintage no longer matches the current cache. The **heatmap** page shows a correlation grid for a constrained variable set within one domain. Each page states its active settings, shows `n` alongside `r`, offers CSV and Excel export (the Excel export includes a self-describing `About` sheet), and links to the "Understanding the correlations" section above for how to read a coefficient.
 
 ---
 
@@ -177,7 +191,8 @@ faostat-corr-explorer/
 │   ├── access/      # auth, catalogue, item-chunked and bulk fetch
 │   ├── storage/     # cache, registry, DuckDB correlation store
 │   ├── transform/   # transforms, filters, standardisation, wide matrix
-│   ├── engine/      # masked correlation, blocked top-K, relationships, significance, coverage
+│   ├── engine/      # masked correlation, blocked top-K, relationships, significance, coverage,
+│   │                # backtest, residuals, country_spread
 │   ├── app/         # Streamlit dashboard, rebuild, plotting, export
 │   │   ├── Home.py              # correlate-against-one explorer (landing page)
 │   │   └── pages/
@@ -209,7 +224,7 @@ Run the test suite through the virtual environment:
 .venv\Scripts\python.exe -m pytest -v
 ```
 
-The project ships a comprehensive automated suite (97 tests at the v0.1.0 hardening commit; 139 at v0.2.0; 182 at v0.3.0) plus `verify_all.py` for an end-to-end pass against live data.
+The project ships a comprehensive automated suite (97 tests at the v0.1.0 hardening commit; 139 at v0.2.0; 182 at v0.3.0; 243 at v0.4.0) plus `verify_all.py` for an end-to-end pass against live data.
 
 ## Implementation notes
 
