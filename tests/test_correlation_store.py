@@ -69,11 +69,13 @@ def test_open_store_migrates_legacy_table_missing_provenance_columns(tmp_path):
     assert len(rows) == 1
     assert rows.iloc[0]["exclude_aggregates"] is None or pd.isna(rows.iloc[0]["exclude_aggregates"])
     assert pd.isna(rows.iloc[0]["min_variable_coverage"])
-    # v0.2.0 additions (review items A2/A4/C): a legacy row was never
-    # winsorized, never classified, and has no build metadata at all - NULL
-    # throughout, same treatment as the original two provenance columns,
-    # rather than a guessed default.
-    for column in ("winsorize", "relationship", "data_vintage", "package_version", "built_at"):
+    # v0.2.0/v0.3.0 additions (review items A2/A4/C/B6): a legacy row was
+    # never winsorized, never classified, and has no build metadata at all -
+    # NULL throughout, same treatment as the original two provenance
+    # columns, rather than a guessed default.
+    for column in (
+        "winsorize", "relationship", "data_vintage", "package_version", "built_at", "mechanical",
+    ):
         assert pd.isna(rows.iloc[0][column])
 
     # A legacy store must also still support list_configs (architecture.md
@@ -94,6 +96,7 @@ def test_open_store_migrates_legacy_table_missing_provenance_columns(tmp_path):
         data_vintage='{"QCL": "2026-01-01T00:00:00+00:00"}',
         package_version="0.2.0",
         built_at="2026-01-01T00:00:00+00:00",
+        mechanical="exclude",
     )
     fresh_rows = conn.execute(
         "SELECT * FROM correlations WHERE config_hash = 'freshhash'"
@@ -103,6 +106,7 @@ def test_open_store_migrates_legacy_table_missing_provenance_columns(tmp_path):
     assert (fresh_rows["winsorize"] == 0.01).all()
     assert (fresh_rows["relationship"] == "none").all()
     assert (fresh_rows["package_version"] == "0.2.0").all()
+    assert (fresh_rows["mechanical"] == "exclude").all()
 
     # The now-two-config store (one legacy, one fresh) still lists both.
     assert set(list_configs(conn)["config_hash"]) == {"legacyhash", "freshhash"}
@@ -247,6 +251,27 @@ def test_list_configs_reports_each_build_once(tmp_path):
         "aggexcluded": True,
     }
     assert (configs["rows"] == 1).all()
+
+
+def test_list_configs_reports_mechanical_setting(tmp_path):
+    """review item B6, v0.3.0: mechanical ("exclude"/"tag") is part of
+    compute_config_hash but wasn't itself a stored column before this - so
+    an export naming only the config_hash couldn't say which mode a build
+    used without re-hashing every combination. list_configs must surface it
+    like every other build setting."""
+    conn = open_store(tmp_path / "corr.duckdb")
+    write_topk_block(
+        conn,
+        _sample_block(),
+        method="pearson",
+        transform="growth",
+        config_hash="taghash",
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        mechanical="tag",
+    )
+    configs = list_configs(conn)
+    assert configs.iloc[0]["mechanical"] == "tag"
 
 
 def test_has_config_and_clear_config_round_trip(tmp_path):

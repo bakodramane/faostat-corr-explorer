@@ -176,3 +176,19 @@ def test_data_vintage_recorded_matches_manifest_pulled_at(monkeypatch, tmp_path)
     conn.close()
 
     assert json.loads(stored_vintage) == {"QCL": domain_manifest_entry("QCL")["pulled_at"]}
+
+
+def test_mechanical_setting_recorded_on_stored_rows(monkeypatch, tmp_path):
+    """review item B6, v0.3.0: mechanical is part of compute_config_hash but
+    wasn't itself persisted before this - correlate() must write the
+    mechanical mode it actually ran with, not leave it NULL."""
+    store_path = _seed(monkeypatch, tmp_path)
+    _run_correlate(mechanical="tag")
+
+    conn = correlation_store_module.open_store(store_path)
+    stored_mechanical = conn.execute(
+        "SELECT DISTINCT mechanical FROM correlations"
+    ).fetchone()[0]
+    conn.close()
+
+    assert stored_mechanical == "tag"

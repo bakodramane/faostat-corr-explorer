@@ -60,7 +60,8 @@ def open_store(path: Path = CORR_STORE_PATH) -> duckdb.DuckDBPyConnection:
             relationship VARCHAR,
             data_vintage VARCHAR,
             package_version VARCHAR,
-            built_at VARCHAR
+            built_at VARCHAR,
+            mechanical VARCHAR
         )
         """
     )
@@ -89,6 +90,13 @@ def open_store(path: Path = CORR_STORE_PATH) -> duckdb.DuckDBPyConnection:
     conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS data_vintage VARCHAR")
     conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS package_version VARCHAR")
     conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS built_at VARCHAR")
+    # mechanical (review item B6, v0.3.0): part of config_hash since v0.2.0
+    # (compute_config_hash), but never itself stored - so a config_hash
+    # alone couldn't tell an export whether its build used "exclude" or
+    # "tag" without re-hashing every combination. NULL for a row written
+    # before this column existed, same as the other provenance columns
+    # above - never backfilled with a guess.
+    conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS mechanical VARCHAR")
     return conn
 
 
@@ -168,6 +176,7 @@ def write_topk_block(
     data_vintage: str | None = None,
     package_version: str | None = None,
     built_at: str | None = None,
+    mechanical: str | None = None,
 ) -> None:
     """Write one block's top-K rows (as yielded by
     engine.topk.build_topk_blocks: var_a, var_b, r, n, relationship keyed by
@@ -175,10 +184,10 @@ def write_topk_block(
     method/transform/config_hash, full provenance (exclude_aggregates,
     min_variable_coverage, winsorize) that a later scatter needs to rebuild
     the exact two-variable slice that produced this row, and build metadata
-    (data_vintage, package_version, built_at) that is recorded but not part
-    of what a scatter replays. Called once per block so results land
-    incrementally rather than being accumulated in memory across the whole
-    build.
+    (data_vintage, package_version, built_at, mechanical) that is recorded
+    but not part of what a scatter replays. Called once per block so results
+    land incrementally rather than being accumulated in memory across the
+    whole build.
 
     `block["relationship"]` is optional: a block from a caller that predates
     review item A4 (or a test fixture not exercising it) is stored as "none"
@@ -207,13 +216,14 @@ def write_topk_block(
             "data_vintage": data_vintage,
             "package_version": package_version,
             "built_at": built_at,
+            "mechanical": mechanical,
         }
     )
     conn.execute(
         f"INSERT INTO {TABLE_NAME} "
         "SELECT var_a, var_b, r, n, method, transform, domain_a, domain_b, config_hash, "
         "exclude_aggregates, min_variable_coverage, winsorize, relationship, "
-        "data_vintage, package_version, built_at "
+        "data_vintage, package_version, built_at, mechanical "
         "FROM to_write"
     )
 
@@ -230,11 +240,11 @@ def list_configs(conn: duckdb.DuckDBPyConnection) -> pd.DataFrame:
         f"""
         SELECT config_hash, transform, method, exclude_aggregates,
                min_variable_coverage, winsorize, data_vintage, package_version,
-               built_at, COUNT(*) AS rows
+               built_at, mechanical, COUNT(*) AS rows
         FROM {TABLE_NAME}
         GROUP BY config_hash, transform, method, exclude_aggregates,
                  min_variable_coverage, winsorize, data_vintage, package_version,
-                 built_at
+                 built_at, mechanical
         ORDER BY rows DESC, config_hash
         """
     ).fetchdf()

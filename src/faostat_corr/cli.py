@@ -298,6 +298,7 @@ def correlate(
             data_vintage=data_vintage,
             package_version=package_version,
             built_at=built_at,
+            mechanical=mechanical,
         )
         rows_written += len(block)
 

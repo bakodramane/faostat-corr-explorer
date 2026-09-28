@@ -353,6 +353,11 @@ config = {
     "exclude_aggregates": active_config["exclude_aggregates"],
     "min_variable_coverage": active_config["min_variable_coverage"],
     "winsorize": active_config["winsorize"],
+    "mechanical (this configuration's build setting)": (
+        active_config["mechanical"]
+        if not pd.isna(active_config["mechanical"])
+        else "unknown (predates mechanical-setting tracking)"
+    ),
     "built_at (this configuration)": built_at if not pd.isna(built_at) else "unknown (predates tracking)",
     "built_with_package_version": (
         built_package_version if not pd.isna(built_package_version) else "unknown (predates tracking)"

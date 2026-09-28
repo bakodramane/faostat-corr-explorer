@@ -126,22 +126,30 @@ def _patch_correlation_store(monkeypatch, tmp_path):
 
 
 def _capture_export_df(monkeypatch) -> dict:
-    """Patches export.to_csv_bytes (same re-import-on-every-run mechanism as
-    _patch_correlation_store above) to record the exact DataFrame the page
-    hands it, then delegate to the real implementation - since AppTest's
-    Dataframe element is read-only (no way to simulate clicking a row) and a
-    download_button's `data=` bytes aren't inspectable through AppTest
-    either, this is the only way to verify the export section's own output
-    (in particular `_merge_variable_details`'s per-side code/unit columns)
-    rather than only that the page runs without raising."""
+    """Patches export.to_csv_bytes and export.build_about_sheet (same
+    re-import-on-every-run mechanism as _patch_correlation_store above) to
+    record the exact DataFrame/config dict the page hands them, then
+    delegate to the real implementations - since AppTest's Dataframe element
+    is read-only (no way to simulate clicking a row) and a download_button's
+    `data=` bytes aren't inspectable through AppTest either, this is the
+    only way to verify the export section's own output (in particular
+    `_merge_variable_details`'s per-side code/unit columns, and the About
+    sheet's config dict) rather than only that the page runs without
+    raising."""
     captured: dict = {}
     real_to_csv_bytes = export_module.to_csv_bytes
+    real_build_about_sheet = export_module.build_about_sheet
 
     def _capturing_to_csv_bytes(df):
         captured["export_df"] = df.copy()
         return real_to_csv_bytes(df)
 
+    def _capturing_build_about_sheet(config, column_notes):
+        captured["about_config"] = dict(config)
+        return real_build_about_sheet(config, column_notes)
+
     monkeypatch.setattr(export_module, "to_csv_bytes", _capturing_to_csv_bytes)
+    monkeypatch.setattr(export_module, "build_about_sheet", _capturing_build_about_sheet)
     return captured
 
 
@@ -184,6 +192,7 @@ def test_leaderboard_export_wired_with_full_provenance_and_no_exception(monkeypa
         data_vintage='{"QCL": "2024-01-01T00:00:00Z"}',
         package_version="9.9.9",
         built_at="2024-01-01T00:00:00Z",
+        mechanical="tag",
     )
 
     at = AppTest.from_file(str(LEADERBOARD_PATH), default_timeout=30)
@@ -203,6 +212,11 @@ def test_leaderboard_export_wired_with_full_provenance_and_no_exception(monkeypa
     assert export_df.iloc[0]["element_code_b"] == "5312"
     assert export_df.iloc[0]["item_b"] == "Wheat"
     assert export_df.iloc[0]["unit_b"] == "ha"
+
+    # review item B6: mechanical is part of compute_config_hash but wasn't
+    # itself a stored/exported column before this - the About sheet's
+    # config dict must carry the build's actual value, not omit it.
+    assert captured["about_config"]["mechanical (this configuration's build setting)"] == "tag"
 
 
 def test_leaderboard_export_merges_codes_across_two_domains_without_desyncing_rows(
