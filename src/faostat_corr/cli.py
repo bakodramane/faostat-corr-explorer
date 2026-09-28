@@ -43,7 +43,10 @@ from faostat_corr.storage.registry import build_area_registry, build_variable_re
 from faostat_corr.transform.filters import (
     DEFAULT_MIN_VARIABLE_COVERAGE,
     exclude_aggregate_areas,
+    filter_by_area_codes,
     filter_by_variable_coverage,
+    filter_by_year_range,
+    read_area_codes_csv,
 )
 from faostat_corr.transform.standardize import standardize_columns
 from faostat_corr.transform.transforms import (
@@ -179,12 +182,20 @@ def correlate(
     force: bool,
     winsorize: float = DEFAULT_WINSORIZE_LIMIT,
     mechanical: str = DEFAULT_MECHANICAL_MODE,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: list[str] | None = None,
 ) -> None:
     """Build the blocked top-K correlation store from cached domains
     (architecture.md §4.1, §6.4): load -> filter -> transform -> winsorize
     -> standardise -> blocked top-K -> DuckDB, skipping recompute when this
     exact (scope, transform, method, thresholds) has already been built,
-    unless --force is passed (e.g. after a domain refresh)."""
+    unless --force is passed (e.g. after a domain refresh).
+
+    year_from/year_to/area_codes (review item B4) narrow the (area, year)
+    grid before anything else - a region, country-group, or year-window
+    scope - and are part of config_hash like every other setting that
+    changes the coefficients a build produces."""
     config_hash = compute_config_hash(
         domains=domains,
         transform=transform,
@@ -195,6 +206,9 @@ def correlate(
         top_k=top_k,
         winsorize=winsorize,
         mechanical=mechanical,
+        year_from=year_from,
+        year_to=year_to,
+        area_codes=area_codes,
     )
     data_vintage = _data_vintage(domains)
     conn = open_store()
@@ -248,6 +262,8 @@ def correlate(
     raw = load_raw_multi(domains)
     if exclude_aggregates:
         raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
+    raw = filter_by_area_codes(raw, area_codes)
+    raw = filter_by_year_range(raw, year_from, year_to)
     raw = filter_by_variable_coverage(raw, min_variable_coverage)
 
     # Built from this same build's own raw data (review item A4), so the
@@ -299,6 +315,9 @@ def correlate(
             package_version=package_version,
             built_at=built_at,
             mechanical=mechanical,
+            year_from=year_from,
+            year_to=year_to,
+            area_codes=area_codes,
         )
         rows_written += len(block)
 
@@ -430,6 +449,29 @@ def main(argv: list[str] | None = None) -> None:
         help="Recompute even if this exact configuration was already built "
         "(e.g. after a domain refresh).",
     )
+    correlate_parser.add_argument(
+        "--year-from",
+        type=int,
+        default=None,
+        help="Restrict to observations in this year or later (review item "
+        "B4). Note: logdiff/growth/diff still lose the window's first year, "
+        "since they need a prior year to difference against.",
+    )
+    correlate_parser.add_argument(
+        "--year-to",
+        type=int,
+        default=None,
+        help="Restrict to observations in this year or earlier (review item B4).",
+    )
+    correlate_parser.add_argument(
+        "--areas-file",
+        default=None,
+        help="Path to a CSV of area codes (a column named 'Area Code', or a "
+        "bare single-column list) to restrict the build to a custom set of "
+        "areas (review item B4) - e.g. a region or country group exported "
+        "from elsewhere. Area-group membership from FAOSTAT's own API/bulk "
+        "data isn't wired up yet; this is the interim way to scope by area.",
+    )
 
     args = parser.parse_args(argv)
     if args.command == "build":
@@ -458,6 +500,9 @@ def main(argv: list[str] | None = None) -> None:
             force=args.force,
             winsorize=args.winsorize,
             mechanical=args.mechanical,
+            year_from=args.year_from,
+            year_to=args.year_to,
+            area_codes=read_area_codes_csv(args.areas_file) if args.areas_file else None,
         )
 
 

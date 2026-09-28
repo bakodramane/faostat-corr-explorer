@@ -178,6 +178,52 @@ def test_data_vintage_recorded_matches_manifest_pulled_at(monkeypatch, tmp_path)
     assert json.loads(stored_vintage) == {"QCL": domain_manifest_entry("QCL")["pulled_at"]}
 
 
+def test_correlate_applies_year_range_and_narrows_n(monkeypatch, tmp_path):
+    """review item B4: a year-scoped build must actually narrow the (area,
+    year) grid it correlates over (fewer shared cells -> smaller n), and
+    record the scope it used. A different year_from/year_to gives a
+    different config_hash, so both builds coexist in the same store."""
+    store_path = _seed(monkeypatch, tmp_path)
+    _run_correlate()
+    # _sample_raw's two areas share identical values every year (no
+    # area-specific offset), so cross-year variation is the only source of
+    # variance logdiff has to work with - too narrow a window (e.g. 2
+    # years, losing the first to logdiff's own prior-year requirement)
+    # leaves a single surviving year and collapses to zero variance,
+    # dropping the variable entirely. 2012-2016 keeps enough years for a
+    # non-degenerate build while still being narrower than the fixture's
+    # full 2010-2017 range.
+    _run_correlate(year_from=2012, year_to=2016)
+
+    conn = correlation_store_module.open_store(store_path)
+    rows = conn.execute("SELECT year_from, year_to, n FROM correlations").fetchdf()
+    conn.close()
+
+    unscoped_n = rows.loc[rows["year_from"].isna(), "n"].iloc[0]
+    scoped = rows.loc[rows["year_from"] == 2012]
+    assert not scoped.empty
+    assert scoped["year_to"].iloc[0] == 2016
+    assert scoped["n"].iloc[0] < unscoped_n
+
+
+def test_correlate_applies_area_codes_and_narrows_n(monkeypatch, tmp_path):
+    """review item B4: a custom area-code scope (the interim substitute for
+    area-group membership, pending verified FAOSTAT source access) must
+    actually narrow which areas are correlated over."""
+    store_path = _seed(monkeypatch, tmp_path)
+    _run_correlate()
+    _run_correlate(area_codes=["2"])
+
+    conn = correlation_store_module.open_store(store_path)
+    rows = conn.execute("SELECT area_scope, n FROM correlations").fetchdf()
+    conn.close()
+
+    unscoped_n = rows.loc[rows["area_scope"].isna(), "n"].iloc[0]
+    scoped = rows.loc[rows["area_scope"] == "2"]
+    assert not scoped.empty
+    assert scoped["n"].iloc[0] < unscoped_n
+
+
 def test_mechanical_setting_recorded_on_stored_rows(monkeypatch, tmp_path):
     """review item B6, v0.3.0: mechanical is part of compute_config_hash but
     wasn't itself persisted before this - correlate() must write the

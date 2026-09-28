@@ -4,7 +4,12 @@ import numpy as np
 import pandas as pd
 
 from faostat_corr.storage.cache import load_area_registry_multi, load_raw_multi
-from faostat_corr.transform.filters import exclude_aggregate_areas, filter_by_variable_coverage
+from faostat_corr.transform.filters import (
+    exclude_aggregate_areas,
+    filter_by_area_codes,
+    filter_by_variable_coverage,
+    filter_by_year_range,
+)
 from faostat_corr.transform.standardize import standardize_columns
 from faostat_corr.transform.transforms import apply_transform, rank_transform, winsorize_columns
 from faostat_corr.transform.wide import ObservationKey, VariableId, build_wide_matrix
@@ -18,22 +23,32 @@ def rebuild_transformed_matrix(
     transform: str,
     method: str,
     winsorize: float = 0.0,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: list[str] | None = None,
 ) -> tuple[np.ndarray, list[VariableId], list[tuple[str, int]]]:
     """Rebuild the transformed wide matrix under an exact build
-    configuration: the same load -> filter(aggregates) -> filter(coverage)
-    -> transform -> winsorize -> (rank if spearman) pipeline
-    faostat_corr.cli.correlate uses before standardising and running the
-    blocked top-K builder.
+    configuration: the same load -> filter(aggregates) -> filter(area
+    scope) -> filter(year range) -> filter(coverage) -> transform ->
+    winsorize -> (rank if spearman) pipeline faostat_corr.cli.correlate uses
+    before standardising and running the blocked top-K builder.
 
     Used by the leaderboard scatter to reproduce a stored row's exact
     points from its own recorded provenance, rather than from whatever a
     viewer's current widget state happens to be - a plain, testable
     function rather than inline page code so its output can be checked
     directly against a stored row's r/n.
+
+    year_from/year_to/area_codes (review item B4) narrow the (area, year)
+    grid before variable coverage is computed, so coverage reflects the
+    scoped grid, not the full one - a variable well-covered globally but
+    thin within the chosen scope should be dropped on that basis.
     """
     raw = load_raw_multi(domains)
     if exclude_aggregates:
         raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
+    raw = filter_by_area_codes(raw, area_codes)
+    raw = filter_by_year_range(raw, year_from, year_to)
     raw = filter_by_variable_coverage(raw, min_variable_coverage)
     wide = build_wide_matrix(raw)
     transformed = apply_transform(wide.values, wide.observation_keys, transform)
@@ -51,6 +66,9 @@ def rebuild_standardized_matrix(
     transform: str,
     method: str,
     winsorize: float = 0.0,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: list[str] | None = None,
 ) -> tuple[np.ndarray, list[VariableId], list[ObservationKey]]:
     """rebuild_transformed_matrix, then standardize_columns - the exact
     load -> filter -> transform -> winsorize -> (rank) -> standardise
@@ -74,6 +92,9 @@ def rebuild_standardized_matrix(
         transform=transform,
         method=method,
         winsorize=winsorize,
+        year_from=year_from,
+        year_to=year_to,
+        area_codes=area_codes,
     )
     standardized, kept_variables = standardize_columns(transformed, variables)
     return standardized, kept_variables, observation_keys
@@ -106,6 +127,9 @@ def rebuild_pair_series(
     transform: str,
     method: str,
     winsorize: float = 0.0,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: list[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[ObservationKey]]:
     """Rebuild just the two selected variables' transformed series - not the
     whole domain's wide matrix - to plot a leaderboard pair's scatter.
@@ -137,7 +161,11 @@ def rebuild_pair_series(
     variable-selection filter, and any pair already in the correlation store
     passed it at build time. It only ever drops whole variables, never alters
     a surviving one's series, so omitting it here cannot change this pair's
-    values (asserted in the same test).
+    values (asserted in the same test). year_from/year_to/area_codes (review
+    item B4) are different: unlike coverage, a scope narrows *which cells*
+    a surviving variable's own series carries, so - like exclude_aggregates
+    and winsorize - they must be reapplied here to reproduce a stored row
+    exactly.
 
     Raises ValueError (via list.index) if either variable is absent after
     aggregate exclusion - e.g. a variable that only ever appears in
@@ -147,6 +175,8 @@ def rebuild_pair_series(
     raw = load_raw_multi(domains)
     if exclude_aggregates:
         raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
+    raw = filter_by_area_codes(raw, area_codes)
+    raw = filter_by_year_range(raw, year_from, year_to)
 
     raw = raw.loc[_pair_row_mask(raw, variable_a, variable_b)]
     wide = build_wide_matrix(raw)

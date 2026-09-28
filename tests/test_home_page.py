@@ -165,6 +165,54 @@ def _select_target_containing(at, needle: str):
     return target_select
 
 
+def _observation_count(at) -> int:
+    caption = next(c.value for c in at.caption if "(area, year) observations across" in c.value)
+    text = caption.split("variables over ")[1].split(" (area, year)")[0]
+    return int(text.replace(",", ""))
+
+
+def test_home_page_year_scope_narrows_observations(monkeypatch, tmp_path):
+    """review item B4, integration check: engine/transform.filters' own unit
+    tests cover filter_by_year_range's maths; this confirms the sidebar's
+    Year from/Year to controls actually reach the loaded matrix."""
+    _seed_qcl_only(monkeypatch, tmp_path)
+
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+    unscoped_n = _observation_count(at)
+
+    year_from_input = next(ni for ni in at.sidebar.number_input if ni.label == "Year from")
+    year_from_input.set_value(2010).run(timeout=30)
+    assert not at.exception
+
+    scoped_n = _observation_count(at)
+    assert scoped_n < unscoped_n
+    assert "years 2010-any" in " ".join(c.value for c in at.info)
+
+
+def test_home_page_custom_area_scope_narrows_observations(monkeypatch, tmp_path):
+    """review item B4, integration check: uploading a custom area-code CSV
+    must actually narrow the loaded matrix to those areas - the interim
+    substitute for area-group scoping while its FAOSTAT source is
+    unverified (network-blocked)."""
+    _seed_qcl_only(monkeypatch, tmp_path)
+
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+    unscoped_n = _observation_count(at)
+
+    uploader = next(fu for fu in at.sidebar.file_uploader if "Custom area scope" in fu.label)
+    uploader.set_value(("areas.csv", b"Area Code\n2\n3\n", "text/csv")).run(timeout=30)
+    assert not at.exception
+
+    scoped_n = _observation_count(at)
+    assert scoped_n < unscoped_n
+    assert "2 area code(s) loaded" in " ".join(c.value for c in at.sidebar.caption)
+    assert "2 custom area(s)" in " ".join(c.value for c in at.info)
+
+
 def test_home_page_defaults_to_qcl_when_present_and_renders(monkeypatch, tmp_path):
     _seed_qcl_only(monkeypatch, tmp_path)
 

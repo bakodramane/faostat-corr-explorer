@@ -230,6 +230,132 @@ def test_rebuild_standardized_matrix_matches_transform_then_standardize_separate
     np.testing.assert_allclose(standardized, expected_standardized, equal_nan=True)
 
 
+# --- Year and area-code scoping (review item B4) ---------------------------
+
+
+def test_rebuild_transformed_matrix_applies_year_range(monkeypatch, tmp_path):
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _synthetic_qcl_raw()  # years 2010-2015
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    _, _, keys = rebuild_transformed_matrix(
+        ["QCL"],
+        exclude_aggregates=False,
+        min_variable_coverage=0.0,
+        transform="levels",
+        method="pearson",
+        year_from=2012,
+        year_to=2013,
+    )
+
+    years_in_scope = {year for _, year in keys}
+    assert years_in_scope == {2012, 2013}
+
+
+def test_rebuild_transformed_matrix_applies_area_codes(monkeypatch, tmp_path):
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _synthetic_qcl_raw()  # areas "2" (Afghanistan), "3" (Albania), "9999" (World)
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    _, _, keys = rebuild_transformed_matrix(
+        ["QCL"],
+        exclude_aggregates=False,
+        min_variable_coverage=0.0,
+        transform="levels",
+        method="pearson",
+        area_codes=["2"],
+    )
+
+    areas_in_scope = {area for area, _ in keys}
+    assert areas_in_scope == {"2"}
+
+
+def test_rebuild_transformed_matrix_year_and_area_scope_are_a_noop_when_unset(
+    monkeypatch, tmp_path
+):
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _synthetic_qcl_raw()
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    scoped_args = dict(
+        exclude_aggregates=False, min_variable_coverage=0.0, transform="levels", method="pearson"
+    )
+    unscoped = rebuild_transformed_matrix(["QCL"], **scoped_args)
+    explicitly_unscoped = rebuild_transformed_matrix(
+        ["QCL"], **scoped_args, year_from=None, year_to=None, area_codes=None
+    )
+
+    assert unscoped[1] == explicitly_unscoped[1]
+    assert unscoped[2] == explicitly_unscoped[2]
+    np.testing.assert_array_equal(unscoped[0], explicitly_unscoped[0])
+
+
+def test_pair_series_matches_full_matrix_path_under_year_and_area_scope(monkeypatch, tmp_path):
+    """The scope must be reapplied by rebuild_pair_series, not skipped like
+    min_variable_coverage is - unlike coverage, a scope changes which cells
+    a surviving variable's own series carries."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _nonadditive_wheat_raw(extra_rows=_maize_rows_at_unshared_area())
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    full_r, full_n = _full_path_pair_rn(
+        WHEAT_PRODUCTION,
+        WHEAT_AREA_HARVESTED,
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="growth",
+        method="pearson",
+    )
+    # _full_path_pair_rn doesn't thread year_from/area_codes through, so
+    # apply the same scope directly here to compare a genuinely narrowed
+    # full-matrix path against the two-variable path.
+    scoped_transformed, scoped_variables, scoped_keys = rebuild_transformed_matrix(
+        ["QCL"],
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="growth",
+        method="pearson",
+        year_from=2003,
+        area_codes=["2", "3"],
+    )
+    scatter = scatter_dataframe(
+        scoped_transformed[:, scoped_variables.index(WHEAT_PRODUCTION)],
+        scoped_transformed[:, scoped_variables.index(WHEAT_AREA_HARVESTED)],
+        scoped_keys,
+    )
+    scoped_full_r, scoped_full_n = recompute_r_n(scatter)
+
+    pair_r, pair_n = _pair_path_rn(
+        WHEAT_PRODUCTION,
+        WHEAT_AREA_HARVESTED,
+        exclude_aggregates=True,
+        transform="growth",
+        method="pearson",
+    )
+    values_a, values_b, keys = rebuild_pair_series(
+        WHEAT_PRODUCTION,
+        WHEAT_AREA_HARVESTED,
+        exclude_aggregates=True,
+        transform="growth",
+        method="pearson",
+        year_from=2003,
+        area_codes=["2", "3"],
+    )
+    scoped_pair_scatter = scatter_dataframe(values_a, values_b, keys)
+    scoped_pair_r, scoped_pair_n = recompute_r_n(scoped_pair_scatter)
+
+    # Sanity: the scope must have actually narrowed something versus the
+    # unscoped pair path, or this test would pass vacuously.
+    assert scoped_pair_n < pair_n
+    assert scoped_pair_n == scoped_full_n
+    assert scoped_pair_r == pytest.approx(scoped_full_r, abs=1e-5)
+    assert full_n != scoped_full_n  # full_r/full_n unused otherwise; documents the contrast
+
+
 # --- Two-variable rebuild path (hardening pass) ---------------------------
 #
 # rebuild_pair_series rebuilds only the two selected variables' columns, to

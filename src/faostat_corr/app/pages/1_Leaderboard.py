@@ -136,6 +136,9 @@ def _pair_series(
     transform: str,
     method: str,
     winsorize: float,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: tuple[str, ...] | None = None,
 ):
     """Cached wrapper: rebuilds *only the two selected variables'* columns
     under the row's own stored build configuration (the row-provenance
@@ -148,7 +151,10 @@ def _pair_series(
     it yields r/n identical to the full path (proven in
     tests/test_scatter_provenance.py) but renders in a fraction of the time
     and memory. min_variable_coverage isn't passed - a stored pair already
-    passed it, and it cannot change a surviving pair's values."""
+    passed it, and it cannot change a surviving pair's values. year_from/
+    year_to/area_codes (review item B4) *are* passed through, unlike
+    coverage: a scope changes which cells a surviving variable's own series
+    carries, so it must be reapplied to reproduce a stored row exactly."""
     return rebuild_pair_series(
         variable_a,
         variable_b,
@@ -156,6 +162,9 @@ def _pair_series(
         transform=transform,
         method=method,
         winsorize=winsorize,
+        year_from=year_from,
+        year_to=year_to,
+        area_codes=list(area_codes) if area_codes else None,
     )
 
 
@@ -353,6 +362,11 @@ config = {
     "exclude_aggregates": active_config["exclude_aggregates"],
     "min_variable_coverage": active_config["min_variable_coverage"],
     "winsorize": active_config["winsorize"],
+    "year_from (this configuration's build scope)": active_config.get("year_from"),
+    "year_to (this configuration's build scope)": active_config.get("year_to"),
+    "area_scope (this configuration's build scope)": (
+        active_config.get("area_scope") or "(none - all areas)"
+    ),
     "mechanical (this configuration's build setting)": (
         active_config["mechanical"]
         if not pd.isna(active_config["mechanical"])
@@ -434,6 +448,16 @@ if (
 row_exclude_aggregates = bool(row_exclude_aggregates)
 row_min_variable_coverage = float(row_min_variable_coverage)
 row_winsorize = float(row_winsorize)
+# year_from/year_to/area_scope (review item B4): NULL here means "no scope
+# was applied" (the common case), not "unknown" - unlike the three columns
+# above, there is no pre-v0.4.0 ambiguity to guard against, since scoping
+# didn't exist before this column did.
+row_year_from = row.get("year_from")
+row_year_from = None if pd.isna(row_year_from) else int(row_year_from)
+row_year_to = row.get("year_to")
+row_year_to = None if pd.isna(row_year_to) else int(row_year_to)
+row_area_scope = row.get("area_scope")
+row_area_codes = None if pd.isna(row_area_scope) else tuple(row_area_scope.split(","))
 
 try:
     values_a, values_b, observation_keys = _pair_series(
@@ -443,6 +467,9 @@ try:
         row["transform"],
         row["method"],
         row_winsorize,
+        row_year_from,
+        row_year_to,
+        row_area_codes,
     )
 except ValueError:
     st.warning(
@@ -468,11 +495,18 @@ if not (r_matches and n_matches):
     )
     st.stop()
 
+scope_bits = []
+if row_year_from is not None or row_year_to is not None:
+    scope_bits.append(f"years {row_year_from or 'any'}-{row_year_to or 'any'}")
+if row_area_codes:
+    scope_bits.append(f"{len(row_area_codes)} custom area(s)")
+scope_suffix = f", scope = **{', '.join(scope_bits)}**" if scope_bits else ""
+
 st.caption(
     f"transform = **{row['transform']}**, method = **{row['method']}**, "
     f"aggregate areas **{'excluded' if row_exclude_aggregates else 'included'}**, "
     f"min_variable_coverage = **{row_min_variable_coverage:g}**, "
-    f"winsorize = **{row_winsorize:g}** - the exact "
+    f"winsorize = **{row_winsorize:g}**{scope_suffix} - the exact "
     f"settings this row was built with. r = {row['r']:.3f}, n = {row['n']:,} "
     f"(recomputed from these {recomputed_n:,} plotted points: "
     f"r = {recomputed_r:.3f})."
@@ -487,7 +521,8 @@ if row["method"] == "spearman":
     # (review item C) - a second, independent way to compute this row's
     # Spearman r, worth showing alongside the stored (approximate) one.
     raw_values_a, raw_values_b, raw_keys = _pair_series(
-        variable_a, variable_b, row_exclude_aggregates, row["transform"], "pearson", row_winsorize
+        variable_a, variable_b, row_exclude_aggregates, row["transform"], "pearson", row_winsorize,
+        row_year_from, row_year_to, row_area_codes,
     )
     exact_r = exact_spearman(scatter_dataframe(raw_values_a, raw_values_b, raw_keys))
     st.caption(

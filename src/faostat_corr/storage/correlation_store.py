@@ -61,7 +61,10 @@ def open_store(path: Path = CORR_STORE_PATH) -> duckdb.DuckDBPyConnection:
             data_vintage VARCHAR,
             package_version VARCHAR,
             built_at VARCHAR,
-            mechanical VARCHAR
+            mechanical VARCHAR,
+            year_from BIGINT,
+            year_to BIGINT,
+            area_scope VARCHAR
         )
         """
     )
@@ -97,6 +100,13 @@ def open_store(path: Path = CORR_STORE_PATH) -> duckdb.DuckDBPyConnection:
     # before this column existed, same as the other provenance columns
     # above - never backfilled with a guess.
     conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS mechanical VARCHAR")
+    # year_from/year_to/area_scope (review item B4, v0.4.0): NULL for a row
+    # written before this column existed - "unscoped" and "predates
+    # tracking" are different states (see winsorize/relationship above), so
+    # never backfilled with a guess, only restored by a --force rebuild.
+    conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS year_from BIGINT")
+    conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS year_to BIGINT")
+    conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS area_scope VARCHAR")
     return conn
 
 
@@ -111,6 +121,9 @@ def compute_config_hash(
     top_k: int,
     winsorize: float = 0.0,
     mechanical: str = "exclude",
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: Sequence[str] | None = None,
 ) -> str:
     """Stable hash of a build's (scope, transform, method, thresholds), so a
     re-run of the same configuration can read the store (via has_config)
@@ -123,7 +136,12 @@ def compute_config_hash(
     likewise changes *which pairs* a build stores - "exclude" drops a
     classified pair from top-K entirely, freeing its slot for another pair -
     so two builds differing only in this setting are different builds, not
-    the same one re-labelled."""
+    the same one re-labelled. year_from/year_to/area_codes (review item B4,
+    v0.4.0) narrow the (area, year) grid itself, which changes every
+    coefficient computed from it - the same reasoning as exclude_aggregates
+    or min_variable_coverage, just a finer-grained cut. `area_codes` is
+    sorted before hashing (like `domains`) so the same custom scope given in
+    a different order hashes identically."""
     payload = {
         "domains": sorted(domains),
         "transform": transform,
@@ -134,6 +152,9 @@ def compute_config_hash(
         "top_k": top_k,
         "winsorize": winsorize,
         "mechanical": mechanical,
+        "year_from": year_from,
+        "year_to": year_to,
+        "area_codes": sorted(area_codes) if area_codes else None,
     }
     encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:16]
@@ -173,6 +194,9 @@ def write_topk_block(
     exclude_aggregates: bool,
     min_variable_coverage: float,
     winsorize: float = 0.0,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: Sequence[str] | None = None,
     data_vintage: str | None = None,
     package_version: str | None = None,
     built_at: str | None = None,
@@ -182,12 +206,18 @@ def write_topk_block(
     engine.topk.build_topk_blocks: var_a, var_b, r, n, relationship keyed by
     variable_id tuple) to the store, tagged with this build's
     method/transform/config_hash, full provenance (exclude_aggregates,
-    min_variable_coverage, winsorize) that a later scatter needs to rebuild
-    the exact two-variable slice that produced this row, and build metadata
-    (data_vintage, package_version, built_at, mechanical) that is recorded
-    but not part of what a scatter replays. Called once per block so results
-    land incrementally rather than being accumulated in memory across the
-    whole build.
+    min_variable_coverage, winsorize, year_from, year_to, area_codes) that a
+    later scatter needs to rebuild the exact two-variable slice that
+    produced this row, and build metadata (data_vintage, package_version,
+    built_at, mechanical) that is recorded but not part of what a scatter
+    replays. Called once per block so results land incrementally rather
+    than being accumulated in memory across the whole build.
+
+    `area_codes` is stored as a single sorted, comma-joined string
+    (`area_scope`) - the same value repeated on every row of a config, like
+    `data_vintage` - rather than normalised into its own table, since it is
+    read back whole (for the scatter rebuild and the export's About sheet),
+    never queried by individual code.
 
     `block["relationship"]` is optional: a block from a caller that predates
     review item A4 (or a test fixture not exercising it) is stored as "none"
@@ -198,6 +228,7 @@ def write_topk_block(
     if block.empty:
         return
     relationship = block["relationship"] if "relationship" in block.columns else "none"
+    area_scope = ",".join(sorted(area_codes)) if area_codes else None
     to_write = pd.DataFrame(
         {
             "var_a": [_variable_str(v) for v in block["var_a"]],
@@ -217,13 +248,17 @@ def write_topk_block(
             "package_version": package_version,
             "built_at": built_at,
             "mechanical": mechanical,
+            "year_from": year_from,
+            "year_to": year_to,
+            "area_scope": area_scope,
         }
     )
     conn.execute(
         f"INSERT INTO {TABLE_NAME} "
         "SELECT var_a, var_b, r, n, method, transform, domain_a, domain_b, config_hash, "
         "exclude_aggregates, min_variable_coverage, winsorize, relationship, "
-        "data_vintage, package_version, built_at, mechanical "
+        "data_vintage, package_version, built_at, mechanical, "
+        "year_from, year_to, area_scope "
         "FROM to_write"
     )
 
@@ -240,11 +275,11 @@ def list_configs(conn: duckdb.DuckDBPyConnection) -> pd.DataFrame:
         f"""
         SELECT config_hash, transform, method, exclude_aggregates,
                min_variable_coverage, winsorize, data_vintage, package_version,
-               built_at, mechanical, COUNT(*) AS rows
+               built_at, mechanical, year_from, year_to, area_scope, COUNT(*) AS rows
         FROM {TABLE_NAME}
         GROUP BY config_hash, transform, method, exclude_aggregates,
                  min_variable_coverage, winsorize, data_vintage, package_version,
-                 built_at, mechanical
+                 built_at, mechanical, year_from, year_to, area_scope
         ORDER BY rows DESC, config_hash
         """
     ).fetchdf()

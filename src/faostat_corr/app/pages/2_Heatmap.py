@@ -22,7 +22,12 @@ from faostat_corr.app.rebuild import rebuild_transformed_matrix
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, masked_pearson
 from faostat_corr.storage.cache import domain_manifest_entry, list_cached_domains, load_raw_multi
 from faostat_corr.storage.registry import build_variable_registry
-from faostat_corr.transform.filters import DEFAULT_MIN_VARIABLE_COVERAGE
+from faostat_corr.transform.filters import (
+    DEFAULT_MIN_VARIABLE_COVERAGE,
+    filter_by_area_codes,
+    filter_by_year_range,
+    read_area_codes_csv,
+)
 from faostat_corr.transform.standardize import standardize_columns
 from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORMS
 
@@ -42,11 +47,18 @@ st.caption(
 
 
 @st.cache_data(show_spinner="Loading the variable registry...")
-def _registry(domain_code: str) -> pd.DataFrame:
+def _registry(
+    domain_code: str,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: tuple[str, ...] | None = None,
+) -> pd.DataFrame:
     try:
         raw = load_raw_multi([domain_code])
     except FileNotFoundError:
         return pd.DataFrame()
+    raw = filter_by_area_codes(raw, area_codes)
+    raw = filter_by_year_range(raw, year_from, year_to)
     return build_variable_registry(raw)
 
 
@@ -58,12 +70,15 @@ def _standardized_matrix(
     transform: str,
     method: str,
     winsorize: float,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: tuple[str, ...] | None = None,
 ):
     """Reuses the same rebuild + standardise pipeline the Leaderboard scatter
     and `faostat-corr correlate` use (app/rebuild.py, transform/standardize.py)
-    so the heatmap applies the identical aggregate-exclusion, coverage, and
-    winsorisation as the rest of the app, rather than a page-specific
-    variant."""
+    so the heatmap applies the identical aggregate-exclusion, coverage,
+    winsorisation, and year/area scope (review item B4) as the rest of the
+    app, rather than a page-specific variant."""
     transformed, variables, _ = rebuild_transformed_matrix(
         [domain_code],
         exclude_aggregates=exclude_aggregates,
@@ -71,6 +86,9 @@ def _standardized_matrix(
         transform=transform,
         method=method,
         winsorize=winsorize,
+        year_from=year_from,
+        year_to=year_to,
+        area_codes=list(area_codes) if area_codes else None,
     )
     return standardize_columns(transformed, variables)
 
@@ -114,9 +132,32 @@ exclude_aggregates = st.sidebar.checkbox(
     "Exclude aggregate areas (regions, income groups, World)", value=True
 )
 
-registry = _registry(domain)
+# Year and custom area-code scoping (review item B4) - area-*group*
+# membership from FAOSTAT's own API/bulk data isn't wired up yet (pending
+# verified access to the authoritative source); a custom area-code list is
+# the interim way to scope by area.
+year_scope_cols = st.sidebar.columns(2)
+year_from = year_scope_cols[0].number_input(
+    "Year from", min_value=1900, max_value=2100, value=None, step=1, placeholder="any"
+)
+year_to = year_scope_cols[1].number_input(
+    "Year to", min_value=1900, max_value=2100, value=None, step=1, placeholder="any"
+)
+areas_file = st.sidebar.file_uploader(
+    "Custom area scope (CSV with an Area Code column) - optional", type=["csv"]
+)
+area_codes: tuple[str, ...] | None = None
+if areas_file is not None:
+    try:
+        area_codes = tuple(sorted(read_area_codes_csv(areas_file)))
+    except Exception as exc:  # noqa: BLE001 - any parse failure is the user's file, not a bug
+        st.sidebar.error(f"Couldn't read area codes from that file: {exc}")
+    else:
+        st.sidebar.caption(f"{len(area_codes)} area code(s) loaded from the uploaded file.")
+
+registry = _registry(domain, year_from, year_to, area_codes)
 if registry.empty:
-    st.error(f"No cached raw data for domain {domain!r}.")
+    st.error(f"No cached raw data for domain {domain!r} under the active scope.")
     st.stop()
 
 labels_lookup = dict(zip(registry["variable_id"], registry["label"]))
@@ -142,7 +183,15 @@ max_variables = st.number_input(
 
 try:
     standardized, variables = _standardized_matrix(
-        domain, exclude_aggregates, min_variable_coverage, transform, method, winsorize
+        domain,
+        exclude_aggregates,
+        min_variable_coverage,
+        transform,
+        method,
+        winsorize,
+        year_from,
+        year_to,
+        area_codes,
     )
 except FileNotFoundError as exc:
     st.error(str(exc))
@@ -165,12 +214,19 @@ capped_variables = cap_variables_for_heatmap(
     candidate_variables, coverage_lookup, cap=int(max_variables)
 )
 
+scope_bits = []
+if year_from is not None or year_to is not None:
+    scope_bits.append(f"years {year_from or 'any'}-{year_to or 'any'}")
+if area_codes:
+    scope_bits.append(f"{len(area_codes)} custom area(s)")
+scope_suffix = f", scope = **{', '.join(scope_bits)}**" if scope_bits else ""
+
 st.caption(
     f"Domain **{domain}**, transform **{transform}**, method **{method}**, "
     f"aggregate areas **{'excluded' if exclude_aggregates else 'included'}**, "
     f"min_variable_coverage = **{min_variable_coverage:g}**, "
     f"winsorize = **{winsorize:g}**, "
-    f"min_overlap = **{int(min_overlap)}**. Element filter: **{element_choice}**. "
+    f"min_overlap = **{int(min_overlap)}**{scope_suffix}. Element filter: **{element_choice}**. "
     f"Showing **{len(capped_variables)}** of {len(candidate_variables)} candidate "
     f"variable(s)"
     + (
@@ -231,6 +287,9 @@ config = {
     "generated_at": export_df["generated_at"].iloc[0] if len(export_df) else None,
     "package_version": export_package_version,
     "domain": domain,
+    "year_from": year_from,
+    "year_to": year_to,
+    "area_codes (custom scope)": list(area_codes) if area_codes else "(none - all areas)",
     "transform": transform,
     "method": method,
     "winsorize": winsorize,

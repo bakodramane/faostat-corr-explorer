@@ -335,6 +335,86 @@ def test_compute_config_hash_is_stable_and_order_independent_for_domains():
     assert hash_a != hash_c
 
 
+def test_compute_config_hash_distinguishes_scope_settings():
+    """review item B4, v0.4.0: two builds differing only in year_from/
+    year_to/area_codes must not collide on the same config_hash - each is a
+    genuinely different (area, year) support."""
+    base = dict(
+        domains=["QCL"],
+        transform="growth",
+        method="pearson",
+        min_overlap=30,
+        min_variable_coverage=0.0,
+        exclude_aggregates=True,
+        top_k=50,
+    )
+    baseline_hash = compute_config_hash(**base)
+    different_year_from = compute_config_hash(**base, year_from=2000)
+    different_year_to = compute_config_hash(**base, year_to=2020)
+    different_areas = compute_config_hash(**base, area_codes=["2", "3"])
+
+    assert baseline_hash != different_year_from
+    assert baseline_hash != different_year_to
+    assert baseline_hash != different_areas
+    assert len({baseline_hash, different_year_from, different_year_to, different_areas}) == 4
+
+
+def test_compute_config_hash_area_codes_order_independent():
+    base = dict(
+        domains=["QCL"],
+        transform="growth",
+        method="pearson",
+        min_overlap=30,
+        min_variable_coverage=0.0,
+        exclude_aggregates=True,
+        top_k=50,
+    )
+    assert compute_config_hash(**base, area_codes=["3", "2"]) == compute_config_hash(
+        **base, area_codes=["2", "3"]
+    )
+
+
+def test_write_topk_block_stores_year_and_area_scope(tmp_path):
+    conn = open_store(tmp_path / "corr.duckdb")
+    write_topk_block(
+        conn,
+        _sample_block(),
+        method="pearson",
+        transform="growth",
+        config_hash="scopedhash",
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        year_from=2000,
+        year_to=2020,
+        area_codes=["3", "2"],
+    )
+    rows = conn.execute("SELECT * FROM correlations").fetchdf()
+    assert (rows["year_from"] == 2000).all()
+    assert (rows["year_to"] == 2020).all()
+    assert (rows["area_scope"] == "2,3").all()  # sorted, comma-joined
+
+    configs = list_configs(conn)
+    assert configs.iloc[0]["year_from"] == 2000
+    assert configs.iloc[0]["area_scope"] == "2,3"
+
+
+def test_write_topk_block_leaves_scope_columns_null_when_unset(tmp_path):
+    conn = open_store(tmp_path / "corr.duckdb")
+    write_topk_block(
+        conn,
+        _sample_block(),
+        method="pearson",
+        transform="growth",
+        config_hash="unscopedhash",
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+    )
+    rows = conn.execute("SELECT * FROM correlations").fetchdf()
+    assert rows["year_from"].isna().all()
+    assert rows["year_to"].isna().all()
+    assert rows["area_scope"].isna().all()
+
+
 def test_compute_config_hash_distinguishes_aggregate_and_coverage_settings():
     """Milestone 5 audit (architecture.md §6.4): two builds differing only in
     exclude_aggregates, or only in min_variable_coverage, must not collide on

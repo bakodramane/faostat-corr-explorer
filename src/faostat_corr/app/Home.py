@@ -36,7 +36,10 @@ from faostat_corr.storage.registry import build_variable_registry
 from faostat_corr.transform.filters import (
     DEFAULT_MIN_VARIABLE_COVERAGE,
     exclude_aggregate_areas,
+    filter_by_area_codes,
     filter_by_variable_coverage,
+    filter_by_year_range,
+    read_area_codes_csv,
 )
 from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORMS
 from faostat_corr.transform.wide import build_wide_matrix
@@ -59,19 +62,33 @@ st.caption(
 
 
 def _load_raw(
-    domains: list[str], exclude_aggregates: bool, min_variable_coverage: float
+    domains: list[str],
+    exclude_aggregates: bool,
+    min_variable_coverage: float,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: tuple[str, ...] | None = None,
 ) -> pd.DataFrame:
     raw = load_raw_multi(domains)
     if exclude_aggregates:
         raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
+    raw = filter_by_area_codes(raw, area_codes)
+    raw = filter_by_year_range(raw, year_from, year_to)
     return filter_by_variable_coverage(raw, min_variable_coverage)
 
 
 @st.cache_data(show_spinner="Loading the variable registry...")
 def _registry(
-    domains: list[str], exclude_aggregates: bool, min_variable_coverage: float
+    domains: list[str],
+    exclude_aggregates: bool,
+    min_variable_coverage: float,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: tuple[str, ...] | None = None,
 ) -> pd.DataFrame:
-    return build_variable_registry(_load_raw(domains, exclude_aggregates, min_variable_coverage))
+    return build_variable_registry(
+        _load_raw(domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes)
+    )
 
 
 # st.cache_resource (review item B2), not st.cache_data: a multi-domain
@@ -88,6 +105,9 @@ def _standardized_matrix(
     transform: str,
     method: str,
     winsorize: float,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: tuple[str, ...] | None = None,
 ):
     return rebuild_standardized_matrix(
         domains,
@@ -96,21 +116,33 @@ def _standardized_matrix(
         transform=transform,
         method=method,
         winsorize=winsorize,
+        year_from=year_from,
+        year_to=year_to,
+        area_codes=list(area_codes) if area_codes else None,
     )
 
 
 @st.cache_resource(show_spinner="Loading raw levels for gap-coverage scoring...")
-def _raw_matrix(domains: list[str], exclude_aggregates: bool, min_variable_coverage: float):
+def _raw_matrix(
+    domains: list[str],
+    exclude_aggregates: bool,
+    min_variable_coverage: float,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: tuple[str, ...] | None = None,
+):
     """The wide matrix in raw levels - no transform, no winsorisation - for
-    gap_coverage (review item B1), which must measure a candidate's actual
-    presence at a missing cell rather than whatever a transform happens to
-    leave non-NaN there. Built from the same filtered raw data
-    _standardized_matrix's pipeline uses (same domains/exclude_aggregates/
-    min_variable_coverage), so its variable set is a superset of
-    standardized_variables (standardize_columns can drop columns; nothing
-    upstream of it does) and its observation_keys line up with the rest of
-    the page's."""
-    return build_wide_matrix(_load_raw(domains, exclude_aggregates, min_variable_coverage))
+    gap_coverage (review item B1) and the backtest section (review item
+    B3), which both must measure/predict on a candidate's actual presence
+    or level, not whatever a transform happens to leave non-NaN there.
+    Built from the same filtered raw data _standardized_matrix's pipeline
+    uses (same domains/exclude_aggregates/min_variable_coverage/year and
+    area scope), so its variable set is a superset of standardized_variables
+    (standardize_columns can drop columns; nothing upstream of it does) and
+    its observation_keys line up with the rest of the page's."""
+    return build_wide_matrix(
+        _load_raw(domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes)
+    )
 
 
 cached_domains = list_cached_domains()
@@ -130,6 +162,30 @@ if not domains:
     st.warning("Select at least one domain to explore.")
     st.stop()
 domains = sorted(domains)
+
+# Year and custom area-code scoping (review item B4). Area-*group*
+# membership from FAOSTAT's own API/bulk data isn't wired up yet (pending
+# verified access to the authoritative source); a custom area-code list -
+# e.g. exported from elsewhere - is the interim way to scope by area.
+year_scope_cols = st.sidebar.columns(2)
+year_from = year_scope_cols[0].number_input(
+    "Year from", min_value=1900, max_value=2100, value=None, step=1, placeholder="any"
+)
+year_to = year_scope_cols[1].number_input(
+    "Year to", min_value=1900, max_value=2100, value=None, step=1, placeholder="any"
+)
+areas_file = st.sidebar.file_uploader(
+    "Custom area scope (CSV with an Area Code column) - optional",
+    type=["csv"],
+)
+area_codes: tuple[str, ...] | None = None
+if areas_file is not None:
+    try:
+        area_codes = tuple(sorted(read_area_codes_csv(areas_file)))
+    except Exception as exc:  # noqa: BLE001 - any parse failure is the user's file, not a bug
+        st.sidebar.error(f"Couldn't read area codes from that file: {exc}")
+    else:
+        st.sidebar.caption(f"{len(area_codes)} area code(s) loaded from the uploaded file.")
 
 st.sidebar.header("Configuration")
 transform = st.sidebar.selectbox(
@@ -170,16 +226,32 @@ hide_mechanical = st.sidebar.checkbox(
     value=True,
 )
 
+scope_bits = []
+if year_from is not None or year_to is not None:
+    scope_bits.append(f"years {year_from or 'any'}-{year_to or 'any'}")
+if area_codes:
+    scope_bits.append(f"{len(area_codes)} custom area(s)")
+scope_suffix = f", **scope = {', '.join(scope_bits)}**" if scope_bits else ""
 st.info(
     f"Active configuration: **domains = {', '.join(domains)}**, "
-    f"**transform = {transform}**, **method = {method}**."
+    f"**transform = {transform}**, **method = {method}**{scope_suffix}."
 )
 
 try:
     standardized, standardized_variables, observation_keys = _standardized_matrix(
-        domains, exclude_aggregates, min_variable_coverage, transform, method, winsorize
+        domains,
+        exclude_aggregates,
+        min_variable_coverage,
+        transform,
+        method,
+        winsorize,
+        year_from,
+        year_to,
+        area_codes,
     )
-    registry = _registry(domains, exclude_aggregates, min_variable_coverage)
+    registry = _registry(
+        domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes
+    )
 except FileNotFoundError as exc:
     st.error(str(exc))
     st.stop()
@@ -287,7 +359,9 @@ if target is not None:
     # Joined by variable_id rather than position: standardize_columns can
     # drop zero-variance columns, so the raw matrix's column order isn't
     # guaranteed to match standardized_variables'.
-    raw = _raw_matrix(domains, exclude_aggregates, min_variable_coverage)
+    raw = _raw_matrix(
+        domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes
+    )
     raw_target_index = raw.variables.index(target)
     gap_df = gap_coverage(raw.values, raw_target_index, raw.observation_keys)
     gap_df["variable_id"] = raw.variables
@@ -381,6 +455,9 @@ if target is not None:
         "package_version": export_package_version,
         "target": labels_lookup.get(target, str(target)),
         "domains (scope)": domains,
+        "year_from": year_from,
+        "year_to": year_to,
+        "area_codes (custom scope)": list(area_codes) if area_codes else "(none - all areas)",
         "transform": transform,
         "method": method,
         "winsorize": winsorize,
@@ -509,6 +586,9 @@ if target is not None:
             transform=transform,
             method=method,
             winsorize=winsorize,
+            year_from=year_from,
+            year_to=year_to,
+            area_codes=list(area_codes) if area_codes else None,
         )
     except ValueError:
         st.warning(
@@ -534,6 +614,8 @@ if target is not None:
         raw_a, raw_b, raw_keys = rebuild_pair_series(
             target, candidate, exclude_aggregates=exclude_aggregates, transform=transform,
             method="pearson", winsorize=winsorize,
+            year_from=year_from, year_to=year_to,
+            area_codes=list(area_codes) if area_codes else None,
         )
         exact_r = exact_spearman(scatter_dataframe(raw_a, raw_b, raw_keys))
         st.caption(
@@ -547,6 +629,8 @@ if target is not None:
     level_a, level_b, level_keys = rebuild_pair_series(
         target, candidate, exclude_aggregates=exclude_aggregates, transform="levels",
         method="pearson", winsorize=0.0,
+        year_from=year_from, year_to=year_to,
+        area_codes=list(area_codes) if area_codes else None,
     )
     areas_with_both = sorted(
         {

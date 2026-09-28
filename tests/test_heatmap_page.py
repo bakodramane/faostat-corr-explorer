@@ -205,3 +205,30 @@ def test_heatmap_page_export_carries_codes_and_unit_for_both_sides(monkeypatch, 
     assert set(export_df["item_a"]).issubset({"Wheat", "Maize", "Rice"})
     assert export_df["domain"].eq("QCL").all()
     assert export_df["package_version"].notna().all()
+
+
+def test_heatmap_page_year_and_area_scope_narrow_n(monkeypatch, tmp_path):
+    """review item B4, integration check: the sidebar's Year from/Year to
+    and custom area-scope upload must actually reach the rebuilt matrix -
+    engine/transform.filters' own unit tests cover the filtering maths."""
+    _seed_cache(monkeypatch, tmp_path)
+
+    at = AppTest.from_file(str(HEATMAP_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+    unscoped_pairs = at.dataframe[0].value
+    unscoped_n = unscoped_pairs["n"].iloc[0]
+
+    year_from_input = next(ni for ni in at.number_input if ni.label == "Year from")
+    year_from_input.set_value(2010).run(timeout=30)
+    assert not at.exception
+    year_scoped_pairs = at.dataframe[0].value
+    assert (year_scoped_pairs["n"] < unscoped_n).all()
+    assert "years 2010-any" in " ".join(c.value for c in at.caption)
+
+    uploader = next(fu for fu in at.file_uploader if "Custom area scope" in fu.label)
+    uploader.set_value(("areas.csv", b"Area Code\n2\n3\n", "text/csv")).run(timeout=30)
+    assert not at.exception
+    area_scoped_pairs = at.dataframe[0].value
+    assert (area_scoped_pairs["n"] < year_scoped_pairs["n"]).all()
+    assert "2 custom area(s)" in " ".join(c.value for c in at.caption)
