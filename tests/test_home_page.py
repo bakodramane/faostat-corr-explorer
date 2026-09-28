@@ -67,6 +67,29 @@ def _qcl_raw() -> pd.DataFrame:
     return pd.DataFrame(rows, columns=RAW_COLUMNS)
 
 
+def _qcl_raw_with_gap() -> pd.DataFrame:
+    """_qcl_raw, with two deliberate changes for gap-coverage scoring
+    (review B1) to have something other than the fully dense base fixture's
+    NaN (target_missing_n=0) to measure end to end:
+    - wheat production is missing for Country2 in 2010-2015 (6 cells) - the
+      gap itself.
+    - maize production is missing for Country2 in *every* year - a
+      candidate with zero ability to cover that gap, for contrast with
+      wheat area harvested (present for every area-year here, so it fully
+      covers the gap).
+    """
+    raw = _qcl_raw()
+    is_country2_wheat_production_gap = (
+        (raw["Area Code"] == "2")
+        & (raw["Element Code"] == "5510")
+        & (raw["Item Code"] == "15")
+        & (raw["Year"] >= 2010)
+    )
+    is_country2_maize = (raw["Area Code"] == "2") & (raw["Item Code"] == "56")
+    drop = is_country2_wheat_production_gap | is_country2_maize
+    return raw.loc[~drop].reset_index(drop=True)
+
+
 def _rl_raw() -> pd.DataFrame:
     """A second domain, sharing item code "15" with the same "Wheat" item
     label as QCL - a genuine same_item pair (review A4) - to exercise
@@ -118,6 +141,12 @@ def _patch_data_dir(monkeypatch, tmp_path):
 def _seed_qcl_only(monkeypatch, tmp_path):
     _patch_data_dir(monkeypatch, tmp_path)
     save_raw("QCL", _qcl_raw(), source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+
+def _seed_qcl_with_gap(monkeypatch, tmp_path):
+    _patch_data_dir(monkeypatch, tmp_path)
+    save_raw("QCL", _qcl_raw_with_gap(), source="api")
     save_area_registry("QCL", build_area_registry(_area_codes()))
 
 
@@ -193,6 +222,53 @@ def test_home_page_ranked_labels_are_domain_prefixed(monkeypatch, tmp_path):
     ranked = at.dataframe[0].value
     assert {"label", "r", "n", "relationship"}.issubset(ranked.columns)
     assert (ranked["label"].str.startswith("[QCL]")).all()
+
+
+def test_home_page_gap_coverage_columns_wired_end_to_end(monkeypatch, tmp_path):
+    """review item B1, integration check: gap_coverage's own unit tests
+    (tests/test_coverage.py) cover the maths; this confirms Home.py's
+    join-by-variable_id actually lands the right numbers on the right rows
+    when driven through the real page."""
+    _seed_qcl_with_gap(monkeypatch, tmp_path)
+
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+
+    # Wheat area harvested is an identity pair with wheat production
+    # (review A4), hidden by default - switched off here since it's exactly
+    # the candidate this test wants to see.
+    hide_checkbox = next(
+        cb for cb in at.sidebar.checkbox if "related by definition" in cb.label
+    )
+    hide_checkbox.set_value(False).run(timeout=30)
+    assert not at.exception
+
+    # Target = wheat production, which is missing at Country2 for 2010-2015
+    # (6 years) in this fixture - a genuine, non-NaN gap to measure.
+    _select_target_containing(at, "Production - Wheat")
+
+    ranked = at.dataframe[0].value
+    assert {
+        "target_missing_n", "gap_fill_n", "gap_fill_share",
+        "gap_fill_recent_share", "imputation_score",
+    }.issubset(ranked.columns)
+    assert (ranked["target_missing_n"] == 6).all()
+
+    area_harvested_row = ranked[ranked["label"].str.contains("Area harvested")].iloc[0]
+    # Wheat area harvested is present for every area-year in this fixture,
+    # so it fully covers wheat production's 6-cell gap.
+    assert area_harvested_row["gap_fill_n"] == 6
+    assert area_harvested_row["gap_fill_share"] == 1.0
+    assert area_harvested_row["imputation_score"] == pytest.approx(
+        abs(area_harvested_row["r"]) * 1.0
+    )
+
+    # Maize production never reports for Country2 at all in this fixture,
+    # so it cannot fill any of wheat production's Country2 gap either.
+    maize_row = ranked[ranked["label"].str.contains("Maize")].iloc[0]
+    assert maize_row["gap_fill_n"] == 0
+    assert maize_row["gap_fill_share"] == 0.0
 
 
 def test_home_page_cross_domain_loads_both_domains(monkeypatch, tmp_path):

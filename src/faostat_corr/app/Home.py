@@ -15,6 +15,7 @@ from faostat_corr.app.plotting import (
 )
 from faostat_corr.app.rebuild import rebuild_pair_series, rebuild_standardized_matrix
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, one_vs_all_ranked
+from faostat_corr.engine.coverage import gap_coverage
 from faostat_corr.engine.relationships import build_relationship_lookup, classify_pair
 from faostat_corr.storage.cache import (
     domain_manifest_entry,
@@ -29,6 +30,7 @@ from faostat_corr.transform.filters import (
     filter_by_variable_coverage,
 )
 from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORMS
+from faostat_corr.transform.wide import build_wide_matrix
 
 METHODS = ("pearson", "spearman")
 STALE_WARNING_HOURS = 24.0
@@ -83,6 +85,20 @@ def _standardized_matrix(
         method=method,
         winsorize=winsorize,
     )
+
+
+@st.cache_resource(show_spinner="Loading raw levels for gap-coverage scoring...")
+def _raw_matrix(domains: list[str], exclude_aggregates: bool, min_variable_coverage: float):
+    """The wide matrix in raw levels - no transform, no winsorisation - for
+    gap_coverage (review item B1), which must measure a candidate's actual
+    presence at a missing cell rather than whatever a transform happens to
+    leave non-NaN there. Built from the same filtered raw data
+    _standardized_matrix's pipeline uses (same domains/exclude_aggregates/
+    min_variable_coverage), so its variable set is a superset of
+    standardized_variables (standardize_columns can drop columns; nothing
+    upstream of it does) and its observation_keys line up with the rest of
+    the page's."""
+    return build_wide_matrix(_load_raw(domains, exclude_aggregates, min_variable_coverage))
 
 
 cached_domains = list_cached_domains()
@@ -252,6 +268,29 @@ if target is not None:
     ranked["year_min"] = ranked["year_min"].astype("Int64")
     ranked["year_max"] = ranked["year_max"].astype("Int64")
 
+    # Gap coverage (review item B1): how much of the target's own missing
+    # data each candidate could plausibly fill, computed on raw presence -
+    # not the transformed matrix `ranked` was built from, since an imputer
+    # needs the candidate's actual level (gap_coverage's own docstring).
+    # Joined by variable_id rather than position: standardize_columns can
+    # drop zero-variance columns, so the raw matrix's column order isn't
+    # guaranteed to match standardized_variables'.
+    raw = _raw_matrix(domains, exclude_aggregates, min_variable_coverage)
+    raw_target_index = raw.variables.index(target)
+    gap_df = gap_coverage(raw.values, raw_target_index, raw.observation_keys)
+    gap_df["variable_id"] = raw.variables
+    ranked = ranked.merge(
+        gap_df[["variable_id", "target_missing_n", "gap_fill_n", "gap_fill_share", "gap_fill_recent_share"]],
+        on="variable_id",
+        how="left",
+    )
+    # A heuristic ranking aid (review item B1), not a validated score: a
+    # candidate that is both well correlated and well populated where the
+    # target is missing ranks higher than one that is only one or the
+    # other. NaN wherever gap_fill_share itself is (the target has no
+    # eligible missing cells at all - a fully complete series, e.g.).
+    ranked["imputation_score"] = ranked["r"].abs() * ranked["gap_fill_share"]
+
     # Relationships by definition (review item A4): classified here against
     # the live one-vs-all ranking, since this page computes it directly
     # rather than reading pre-built top-K rows from the store (which
@@ -264,13 +303,30 @@ if target is not None:
 
     display_columns = [
         "label", "r", "n", "n_areas", "n_years", "year_min", "year_max",
-        "ci_lower", "ci_upper", "bh_significant", "relationship",
+        "ci_lower", "ci_upper", "bh_significant", "target_missing_n",
+        "gap_fill_n", "gap_fill_share", "gap_fill_recent_share",
+        "imputation_score", "relationship",
     ]
 
     st.subheader(
         f"Correlates of: {labels_lookup.get(target, str(target))} "
         f"({transform} / {method})"
     )
+    st.caption(
+        f"Target is missing {int(ranked['target_missing_n'].iloc[0]) if len(ranked) else 0:,} "
+        "eligible cells (countries where it has any data, years from its own first "
+        "reported year to the cache's last year). gap_fill_share/gap_fill_recent_share "
+        "are the share of those a candidate is present for, overall and in the most "
+        "recent 5 years; imputation_score = |r| x gap_fill_share, a heuristic ranking "
+        "aid, not a validated one - see \"Interpreting results\" in the README."
+    )
+    # Not pre-sorted by imputation_score here: st.dataframe already supports
+    # interactive sort by clicking a column header, and the selection below
+    # (ranked.iloc[selected_rows[0]]) indexes into `ranked` in exactly the
+    # order passed to st.dataframe - pre-sorting a *copy* for display would
+    # desynchronise that mapping. Default order stays sorted by |r| (as
+    # one_vs_all_ranked returns it), the same convention the Leaderboard
+    # page already uses.
     event = st.dataframe(
         ranked[display_columns],
         width="stretch",
@@ -284,7 +340,8 @@ if target is not None:
         "by country. ci_lower/ci_upper (95%, Fisher z-transform, using n_areas) and "
         "bh_significant (Benjamini-Hochberg at 5% false discovery rate across this "
         "list) are screening aids across many simultaneous candidates, not "
-        "confirmatory results - both are blank where n_areas is 3 or fewer."
+        "confirmatory results - both are blank where n_areas is 3 or fewer. Click any "
+        "column header to sort by it."
     )
     st.caption(
         "New to these numbers? See \"Understanding the correlations\" in the README "
