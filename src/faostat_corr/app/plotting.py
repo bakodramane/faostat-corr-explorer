@@ -126,6 +126,36 @@ def indexed_time_series(
     return df[["year", "a_index", "b_index"]].reset_index(drop=True)
 
 
+def residual_highlighted_scatter(scatter: pd.DataFrame, flagged: pd.DataFrame) -> alt.Chart:
+    """A `scatter_dataframe` scatter with the (area, year) cells named in
+    `flagged` (`engine.residuals.compute_residuals`'s own output) drawn in a
+    larger, contrasting colour on top - the "highlight them on the scatter"
+    half of review item B5. `flagged` may be empty (nothing to highlight,
+    e.g. the pair has too few points to fit against); the base layer is
+    drawn regardless, matching plain `st.scatter_chart`'s look when there is
+    nothing to add."""
+    base = (
+        alt.Chart(scatter)
+        .mark_circle(size=40, opacity=0.5, color="steelblue")
+        .encode(x=alt.X("x:Q"), y=alt.Y("y:Q"), tooltip=["area", "year", "x", "y"])
+    )
+    if flagged.empty:
+        return base
+    flagged_keys = set(zip(flagged["area"], flagged["year"]))
+    is_flagged = [
+        (area, year) in flagged_keys for area, year in zip(scatter["area"], scatter["year"])
+    ]
+    highlight_df = scatter.loc[is_flagged]
+    if highlight_df.empty:
+        return base
+    highlight = (
+        alt.Chart(highlight_df)
+        .mark_circle(size=120, color="crimson")
+        .encode(x=alt.X("x:Q"), y=alt.Y("y:Q"), tooltip=["area", "year", "x", "y"])
+    )
+    return base + highlight
+
+
 def cap_variables_for_heatmap(
     variables: list[VariableId],
     coverage: dict[VariableId, int],

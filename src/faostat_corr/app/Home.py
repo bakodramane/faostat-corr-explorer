@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 
 import numpy as np
@@ -17,6 +18,7 @@ from faostat_corr.app.plotting import (
     exact_spearman,
     indexed_time_series,
     recompute_r_n,
+    residual_highlighted_scatter,
     scatter_dataframe,
 )
 from faostat_corr.app.rebuild import rebuild_pair_series, rebuild_standardized_matrix
@@ -26,6 +28,7 @@ from faostat_corr.engine.backtest import run_backtest
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, one_vs_all_ranked
 from faostat_corr.engine.coverage import gap_coverage
 from faostat_corr.engine.relationships import build_relationship_lookup, classify_pair
+from faostat_corr.engine.residuals import compute_residuals
 from faostat_corr.storage.cache import (
     domain_manifest_entry,
     list_cached_domains,
@@ -624,14 +627,53 @@ if target is not None:
             f"r = {detail_r:.3f}."
         )
 
-    st.scatter_chart(scatter, x="x", y="y")
-
     level_a, level_b, level_keys = rebuild_pair_series(
         target, candidate, exclude_aggregates=exclude_aggregates, transform="levels",
         method="pearson", winsorize=0.0,
         year_from=year_from, year_to=year_to,
         area_codes=list(area_codes) if area_codes else None,
     )
+
+    # Residual-based validation (review item B5): a robust fit flags the
+    # country-years that stand out most from the relationship, for a data
+    # reviewer to look at - not to exclude anything, just to surface it.
+    # x_raw/y_raw are the same cells' raw levels (from the levels rebuild
+    # above), looked up by observation key since the levels series can have
+    # a different NaN pattern than the transformed one (e.g. logdiff has no
+    # value at all in a country's first in-scope year, levels does).
+    level_lookup_a = dict(zip(level_keys, level_a))
+    level_lookup_b = dict(zip(level_keys, level_b))
+    scatter_x_raw = np.array([level_lookup_a.get(k, np.nan) for k in pair_keys])
+    scatter_y_raw = np.array([level_lookup_b.get(k, np.nan) for k in pair_keys])
+    flagged = compute_residuals(values_a, values_b, scatter_x_raw, scatter_y_raw, pair_keys)
+
+    st.altair_chart(residual_highlighted_scatter(scatter, flagged), use_container_width=True)
+
+    if not flagged.empty:
+        st.caption(
+            f"{len(flagged)} country-year(s) with the largest standardised residuals "
+            "from a robust (Theil-Sen) fit, highlighted above in red - a data-quality "
+            "screening aid, not a claim that these points are wrong. `x`/`y` are the "
+            "transformed values the fit used; `x_raw`/`y_raw` are the same cells' raw "
+            "levels for context."
+        )
+        st.dataframe(
+            flagged[["area", "year", "x_raw", "y_raw", "x", "y", "standardized_residual", "flag"]],
+            width="stretch",
+            hide_index=True,
+        )
+        pair_slug = re.sub(
+            r"[^A-Za-z0-9]+", "_",
+            f"{labels_lookup.get(target, str(target))}_vs_"
+            f"{labels_lookup.get(candidate, str(candidate))}",
+        ).strip("_")[:80]
+        st.download_button(
+            "Download for data review",
+            data=to_csv_bytes(flagged),
+            file_name=timestamped_filename(f"data_review_{pair_slug}", "csv"),
+            mime="text/csv",
+        )
+
     areas_with_both = sorted(
         {
             key[0]

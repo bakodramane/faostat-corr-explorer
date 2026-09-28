@@ -10,6 +10,7 @@ from faostat_corr.app.plotting import (
     heatmap_dataframe,
     indexed_time_series,
     recompute_r_n,
+    residual_highlighted_scatter,
     scatter_dataframe,
 )
 from faostat_corr.transform.transforms import rank_transform
@@ -232,3 +233,29 @@ def test_heatmap_chart_pins_colour_scale_to_full_correlation_range():
     assert color_scale["domain"] == [-1, 1]
     assert color_scale["domainMid"] == 0
     assert color_scale["scheme"] == "redblue"
+
+
+def test_residual_highlighted_scatter_adds_a_second_layer_for_flagged_points():
+    scatter = pd.DataFrame(
+        {"area": ["A", "B", "C"], "year": [2000, 2001, 2002], "x": [1.0, 2.0, 3.0], "y": [2.0, 4.0, 60.0]}
+    )
+    flagged = pd.DataFrame({"area": ["C"], "year": [2002]})
+
+    chart = residual_highlighted_scatter(scatter, flagged)
+    spec = chart.to_dict()
+
+    assert len(spec["layer"]) == 2
+    highlight_dataset_name = spec["layer"][1]["data"]["name"]
+    highlight_data = spec["datasets"][highlight_dataset_name]
+    assert len(highlight_data) == 1
+    assert highlight_data[0]["area"] == "C"
+
+
+def test_residual_highlighted_scatter_is_a_single_layer_when_nothing_flagged():
+    scatter = pd.DataFrame({"area": ["A"], "year": [2000], "x": [1.0], "y": [2.0]})
+    flagged = pd.DataFrame(columns=["area", "year"])
+
+    chart = residual_highlighted_scatter(scatter, flagged)
+    spec = chart.to_dict()
+
+    assert "layer" not in spec
