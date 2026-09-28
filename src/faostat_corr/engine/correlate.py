@@ -103,6 +103,44 @@ def correlate_one_vs_all(
     return r[0], n[0]
 
 
+def official_share_one_vs_all(
+    matrix: np.ndarray,
+    official_matrix: np.ndarray,
+    target_index: int,
+    min_overlap: int = DEFAULT_MIN_OVERLAP,
+) -> np.ndarray:
+    """For every column, the share of its pairwise-complete overlap with the
+    target column (per correlate_one_vs_all's own `n`) where both cells are
+    flagged "official" (review item A1) - the masked-matrix-product formula
+    (O_a)^T . O_b / n, the same masked-matrix-algebra style as
+    masked_pearson_cross: `official_matrix` (transform.wide.build_official_matrix)
+    is 1.0/0.0/NaN cell-for-cell aligned with `matrix`, zero-filled here the
+    same way `_zero_filled` zero-fills `matrix` in masked_pearson_cross, so a
+    NaN (no data, or Flag unavailable) contributes neither "official" nor
+    "not official" to the count.
+
+    A low official_share alongside a high r is the diagnostic review item A1
+    exists for: the correlation is substantially carried by estimated or
+    imputed cells, so part of it may just restate FAO's own derivation rule
+    rather than genuine co-movement - `filter_by_flag` with a stricter
+    flag_filter is the direct way to check whether it survives.
+
+    NaN wherever `n` (from correlate_one_vs_all under the same min_overlap)
+    is below min_overlap or zero, matching r's own NaN pattern there.
+    """
+    _, n = correlate_one_vs_all(matrix, target_index, min_overlap=min_overlap)
+    target_official = np.nan_to_num(official_matrix[:, target_index : target_index + 1], nan=0.0)
+    candidate_official = np.nan_to_num(official_matrix, nan=0.0)
+    both_official = (target_official.astype(np.float64).T @ candidate_official.astype(np.float64))[0]
+
+    n64 = n.astype(np.float64)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        share = both_official / n64
+    share[n64 <= 0] = np.nan
+    share[n < min_overlap] = np.nan
+    return share.astype(np.float32)
+
+
 def _pairwise_overlap_mask(matrix: np.ndarray, target_index: int) -> np.ndarray:
     """(observations, variables) boolean mask, True wherever the target
     column and that column are both present - the same pairwise-complete
@@ -171,6 +209,7 @@ def one_vs_all_ranked(
     target_index: int,
     observation_keys: list[tuple[str, int]],
     min_overlap: int = DEFAULT_MIN_OVERLAP,
+    official_matrix: np.ndarray | None = None,
 ) -> pd.DataFrame:
     """Ranked correlates of one variable, for direct display in the explorer.
 
@@ -184,6 +223,12 @@ def one_vs_all_ranked(
     the candidates this returns (after the target's own row and any
     below-min_overlap NaN row are dropped) - a screening aid across many
     simultaneous comparisons, not a confirmatory result (README "Caveats").
+
+    `official_matrix` (review item A1, transform.wide.build_official_matrix),
+    if given, adds an official_share column via official_share_one_vs_all -
+    omitted (no column at all, not a column of NaN) when the caller doesn't
+    have one available, e.g. a matrix/official_matrix pair built on different
+    variable sets.
     """
     r, n = correlate_one_vs_all(matrix, target_index, min_overlap=min_overlap)
     areas = [key[0] for key in observation_keys]
@@ -210,6 +255,10 @@ def one_vs_all_ranked(
             "p_value": p_value,
         }
     )
+    if official_matrix is not None:
+        df["official_share"] = official_share_one_vs_all(
+            matrix, official_matrix, target_index, min_overlap=min_overlap
+        )
     df = df.drop(index=target_index)
     df = df.dropna(subset=["r"]).sort_values("r", key=abs, ascending=False).reset_index(drop=True)
     df["bh_significant"] = benjamini_hochberg_flags(df["p_value"].to_numpy())

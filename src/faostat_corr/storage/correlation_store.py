@@ -64,7 +64,8 @@ def open_store(path: Path = CORR_STORE_PATH) -> duckdb.DuckDBPyConnection:
             mechanical VARCHAR,
             year_from BIGINT,
             year_to BIGINT,
-            area_scope VARCHAR
+            area_scope VARCHAR,
+            flag_filter VARCHAR
         )
         """
     )
@@ -107,6 +108,11 @@ def open_store(path: Path = CORR_STORE_PATH) -> duckdb.DuckDBPyConnection:
     conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS year_from BIGINT")
     conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS year_to BIGINT")
     conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS area_scope VARCHAR")
+    # flag_filter (review item A1, v0.5.0): NULL for a row written before
+    # this column existed - "all" (the current default) and "predates
+    # tracking" are different states, same reasoning as year_from/year_to/
+    # area_scope above, so never backfilled with a guess.
+    conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS flag_filter VARCHAR")
     return conn
 
 
@@ -124,6 +130,7 @@ def compute_config_hash(
     year_from: int | None = None,
     year_to: int | None = None,
     area_codes: Sequence[str] | None = None,
+    flag_filter: str = "all",
 ) -> str:
     """Stable hash of a build's (scope, transform, method, thresholds), so a
     re-run of the same configuration can read the store (via has_config)
@@ -141,7 +148,10 @@ def compute_config_hash(
     coefficient computed from it - the same reasoning as exclude_aggregates
     or min_variable_coverage, just a finer-grained cut. `area_codes` is
     sorted before hashing (like `domains`) so the same custom scope given in
-    a different order hashes identically."""
+    a different order hashes identically. flag_filter (review item A1,
+    v0.5.0) narrows the same grid by observation provenance instead of area
+    or year, so it changes coefficients the same way and is part of the hash
+    for the same reason."""
     payload = {
         "domains": sorted(domains),
         "transform": transform,
@@ -155,6 +165,7 @@ def compute_config_hash(
         "year_from": year_from,
         "year_to": year_to,
         "area_codes": sorted(area_codes) if area_codes else None,
+        "flag_filter": flag_filter,
     }
     encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:16]
@@ -201,17 +212,19 @@ def write_topk_block(
     package_version: str | None = None,
     built_at: str | None = None,
     mechanical: str | None = None,
+    flag_filter: str | None = None,
 ) -> None:
     """Write one block's top-K rows (as yielded by
     engine.topk.build_topk_blocks: var_a, var_b, r, n, relationship keyed by
     variable_id tuple) to the store, tagged with this build's
     method/transform/config_hash, full provenance (exclude_aggregates,
-    min_variable_coverage, winsorize, year_from, year_to, area_codes) that a
-    later scatter needs to rebuild the exact two-variable slice that
-    produced this row, and build metadata (data_vintage, package_version,
-    built_at, mechanical) that is recorded but not part of what a scatter
-    replays. Called once per block so results land incrementally rather
-    than being accumulated in memory across the whole build.
+    min_variable_coverage, winsorize, year_from, year_to, area_codes,
+    flag_filter) that a later scatter needs to rebuild the exact
+    two-variable slice that produced this row, and build metadata
+    (data_vintage, package_version, built_at, mechanical) that is recorded
+    but not part of what a scatter replays. Called once per block so
+    results land incrementally rather than being accumulated in memory
+    across the whole build.
 
     `area_codes` is stored as a single sorted, comma-joined string
     (`area_scope`) - the same value repeated on every row of a config, like
@@ -251,6 +264,7 @@ def write_topk_block(
             "year_from": year_from,
             "year_to": year_to,
             "area_scope": area_scope,
+            "flag_filter": flag_filter,
         }
     )
     conn.execute(
@@ -258,7 +272,7 @@ def write_topk_block(
         "SELECT var_a, var_b, r, n, method, transform, domain_a, domain_b, config_hash, "
         "exclude_aggregates, min_variable_coverage, winsorize, relationship, "
         "data_vintage, package_version, built_at, mechanical, "
-        "year_from, year_to, area_scope "
+        "year_from, year_to, area_scope, flag_filter "
         "FROM to_write"
     )
 
@@ -275,11 +289,12 @@ def list_configs(conn: duckdb.DuckDBPyConnection) -> pd.DataFrame:
         f"""
         SELECT config_hash, transform, method, exclude_aggregates,
                min_variable_coverage, winsorize, data_vintage, package_version,
-               built_at, mechanical, year_from, year_to, area_scope, COUNT(*) AS rows
+               built_at, mechanical, year_from, year_to, area_scope, flag_filter,
+               COUNT(*) AS rows
         FROM {TABLE_NAME}
         GROUP BY config_hash, transform, method, exclude_aggregates,
                  min_variable_coverage, winsorize, data_vintage, package_version,
-                 built_at, mechanical, year_from, year_to, area_scope
+                 built_at, mechanical, year_from, year_to, area_scope, flag_filter
         ORDER BY rows DESC, config_hash
         """
     ).fetchdf()

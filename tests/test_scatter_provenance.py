@@ -17,6 +17,7 @@ from faostat_corr.storage.cache import save_area_registry, save_raw
 from faostat_corr.storage.correlation_store import open_store, write_topk_block
 from faostat_corr.storage.registry import build_area_registry
 from faostat_corr.transform.filters import filter_by_variable_coverage
+from faostat_corr.transform.flags import FLAG_FILTERS
 from faostat_corr.transform.standardize import standardize_columns
 from faostat_corr.transform.transforms import TRANSFORMS, apply_transform
 from faostat_corr.transform.wide import build_wide_matrix
@@ -424,6 +425,7 @@ def _full_path_pair_rn(
     transform,
     method,
     winsorize=0.0,
+    flag_filter="all",
 ):
     transformed, variables, keys = rebuild_transformed_matrix(
         [variable_a[0]],
@@ -432,6 +434,7 @@ def _full_path_pair_rn(
         transform=transform,
         method=method,
         winsorize=winsorize,
+        flag_filter=flag_filter,
     )
     scatter = scatter_dataframe(
         transformed[:, variables.index(variable_a)],
@@ -441,7 +444,9 @@ def _full_path_pair_rn(
     return recompute_r_n(scatter)
 
 
-def _pair_path_rn(variable_a, variable_b, *, exclude_aggregates, transform, method, winsorize=0.0):
+def _pair_path_rn(
+    variable_a, variable_b, *, exclude_aggregates, transform, method, winsorize=0.0, flag_filter="all"
+):
     values_a, values_b, keys = rebuild_pair_series(
         variable_a,
         variable_b,
@@ -449,6 +454,7 @@ def _pair_path_rn(variable_a, variable_b, *, exclude_aggregates, transform, meth
         transform=transform,
         method=method,
         winsorize=winsorize,
+        flag_filter=flag_filter,
     )
     scatter = scatter_dataframe(values_a, values_b, keys)
     return recompute_r_n(scatter)
@@ -556,3 +562,83 @@ def test_pair_series_ignores_min_variable_coverage_that_full_path_applies(
     assert pair_n == full_n
     assert not math.isnan(full_r)
     assert pair_r == pytest.approx(full_r, abs=1e-5)
+
+
+# --- Observation flag scoping (review item A1) ------------------------------
+
+
+def _wheat_raw_with_flags(estimated_years: set[int]) -> pd.DataFrame:
+    """The same non-additive wheat/maize fixture as above, with a Flag
+    column: "E" (estimated) for the given years, "A" (official) elsewhere -
+    genuinely different support under exclude_estimated/official_only, not
+    just a cosmetic column, so the provenance comparison below is
+    discriminating rather than vacuous."""
+    raw = _nonadditive_wheat_raw(extra_rows=_maize_rows_at_unshared_area())
+    raw["Flag"] = raw["Year"].apply(lambda year: "E" if year in estimated_years else "A")
+    return raw
+
+
+@pytest.mark.parametrize("flag_filter", FLAG_FILTERS)
+def test_pair_series_matches_full_matrix_path_under_each_flag_filter(
+    monkeypatch, tmp_path, flag_filter
+):
+    """The two-variable rebuild path must reproduce the full-matrix path
+    under every flag_filter setting (review item A1), the same guarantee
+    test_pair_series_matches_full_matrix_path already pins down for
+    transform/exclude_aggregates."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _wheat_raw_with_flags(estimated_years={2004, 2005})
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    full_r, full_n = _full_path_pair_rn(
+        WHEAT_PRODUCTION,
+        WHEAT_AREA_HARVESTED,
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="growth",
+        method="pearson",
+        flag_filter=flag_filter,
+    )
+    pair_r, pair_n = _pair_path_rn(
+        WHEAT_PRODUCTION,
+        WHEAT_AREA_HARVESTED,
+        exclude_aggregates=True,
+        transform="growth",
+        method="pearson",
+        flag_filter=flag_filter,
+    )
+
+    assert pair_n == full_n
+    assert pair_n > 0
+    assert not math.isnan(full_r)
+    assert pair_r == pytest.approx(full_r, abs=1e-5)
+
+
+def test_flag_filter_genuinely_narrows_the_rebuilt_matrix(monkeypatch, tmp_path):
+    """Sanity check that the fixture above is discriminating: official_only
+    must drop the years flagged "E", not silently no-op."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _wheat_raw_with_flags(estimated_years={2004, 2005})
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    _, _, all_keys = rebuild_transformed_matrix(
+        ["QCL"],
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="levels",
+        method="pearson",
+        flag_filter="all",
+    )
+    _, _, official_keys = rebuild_transformed_matrix(
+        ["QCL"],
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="levels",
+        method="pearson",
+        flag_filter="official_only",
+    )
+
+    assert {year for _, year in official_keys} == {y for _, y in all_keys if y not in (2004, 2005)}
+    assert len(official_keys) < len(all_keys)

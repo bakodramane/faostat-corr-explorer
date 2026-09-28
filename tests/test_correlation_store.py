@@ -414,6 +414,44 @@ def test_write_topk_block_leaves_scope_columns_null_when_unset(tmp_path):
     assert rows["year_from"].isna().all()
     assert rows["year_to"].isna().all()
     assert rows["area_scope"].isna().all()
+    assert rows["flag_filter"].isna().all()
+
+
+def test_compute_config_hash_distinguishes_flag_filter():
+    """review item A1, v0.5.0: two builds differing only in flag_filter must
+    not collide on the same config_hash, the same reasoning as
+    test_compute_config_hash_distinguishes_scope_settings."""
+    base = dict(
+        domains=["QCL"],
+        transform="growth",
+        method="pearson",
+        min_overlap=30,
+        min_variable_coverage=0.0,
+        exclude_aggregates=True,
+        top_k=50,
+    )
+    assert compute_config_hash(**base, flag_filter="all") != compute_config_hash(
+        **base, flag_filter="official_only"
+    )
+
+
+def test_write_topk_block_stores_flag_filter(tmp_path):
+    conn = open_store(tmp_path / "corr.duckdb")
+    write_topk_block(
+        conn,
+        _sample_block(),
+        method="pearson",
+        transform="growth",
+        config_hash="flaghash",
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        flag_filter="official_only",
+    )
+    rows = conn.execute("SELECT * FROM correlations").fetchdf()
+    assert (rows["flag_filter"] == "official_only").all()
+
+    configs = list_configs(conn)
+    assert configs.iloc[0]["flag_filter"] == "official_only"
 
 
 def test_compute_config_hash_distinguishes_aggregate_and_coverage_settings():

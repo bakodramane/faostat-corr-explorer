@@ -224,6 +224,35 @@ def test_correlate_applies_area_codes_and_narrows_n(monkeypatch, tmp_path):
     assert scoped["n"].iloc[0] < unscoped_n
 
 
+def _sample_raw_with_flags(estimated_years: set[int]) -> pd.DataFrame:
+    raw = _sample_raw()
+    raw["Flag"] = raw["Year"].apply(lambda year: "E" if year in estimated_years else "A")
+    return raw
+
+
+def test_correlate_applies_flag_filter_and_narrows_n(monkeypatch, tmp_path):
+    """review item A1: a flag_filter narrower than "all" must actually
+    narrow the cells correlated over, and record the flag_filter used - a
+    different flag_filter gives a different config_hash, so both builds
+    coexist in the same store, the same pattern as year_from/area_codes."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    save_raw("QCL", _sample_raw_with_flags(estimated_years={2012, 2013, 2014}), source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+    store_path = _patch_correlation_store_for_cli(monkeypatch, tmp_path)
+
+    _run_correlate()
+    _run_correlate(flag_filter="official_only")
+
+    conn = correlation_store_module.open_store(store_path)
+    rows = conn.execute("SELECT flag_filter, n FROM correlations").fetchdf()
+    conn.close()
+
+    unscoped_n = rows.loc[rows["flag_filter"] == "all", "n"].iloc[0]
+    scoped = rows.loc[rows["flag_filter"] == "official_only"]
+    assert not scoped.empty
+    assert scoped["n"].iloc[0] < unscoped_n
+
+
 def test_mechanical_setting_recorded_on_stored_rows(monkeypatch, tmp_path):
     """review item B6, v0.3.0: mechanical is part of compute_config_hash but
     wasn't itself persisted before this - correlate() must write the

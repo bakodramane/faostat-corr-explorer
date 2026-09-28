@@ -50,6 +50,7 @@ from faostat_corr.transform.filters import (
     filter_by_year_range,
     read_area_codes_csv,
 )
+from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER, FLAG_FILTERS, filter_by_flag
 from faostat_corr.transform.standardize import standardize_columns
 from faostat_corr.transform.transforms import (
     DEFAULT_WINSORIZE_LIMIT,
@@ -187,6 +188,7 @@ def correlate(
     year_from: int | None = None,
     year_to: int | None = None,
     area_codes: list[str] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
 ) -> None:
     """Build the blocked top-K correlation store from cached domains
     (architecture.md §4.1, §6.4): load -> filter -> transform -> winsorize
@@ -197,7 +199,13 @@ def correlate(
     year_from/year_to/area_codes (review item B4) narrow the (area, year)
     grid before anything else - a region, country-group, or year-window
     scope - and are part of config_hash like every other setting that
-    changes the coefficients a build produces."""
+    changes the coefficients a build produces.
+
+    flag_filter (review item A1) narrows the same grid by observation
+    provenance (official/estimated-or-imputed/other) rather than by area or
+    year; it is applied after aggregate exclusion (which operates on Area
+    Code, not Flag) and before the coverage filter, so a row a flag_filter
+    drops also correctly counts against variable coverage."""
     config_hash = compute_config_hash(
         domains=domains,
         transform=transform,
@@ -211,6 +219,7 @@ def correlate(
         year_from=year_from,
         year_to=year_to,
         area_codes=area_codes,
+        flag_filter=flag_filter,
     )
     data_vintage = _data_vintage(domains)
     conn = open_store()
@@ -266,6 +275,7 @@ def correlate(
         raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
     raw = filter_by_area_codes(raw, area_codes)
     raw = filter_by_year_range(raw, year_from, year_to)
+    raw = filter_by_flag(raw, flag_filter)
     raw = filter_by_variable_coverage(raw, min_variable_coverage)
 
     # Built from this same build's own raw data (review item A4), so the
@@ -320,6 +330,7 @@ def correlate(
             year_from=year_from,
             year_to=year_to,
             area_codes=area_codes,
+            flag_filter=flag_filter,
         )
         rows_written += len(block)
 
@@ -484,6 +495,16 @@ def main(argv: list[str] | None = None) -> None:
         "from elsewhere. Area-group membership from FAOSTAT's own API/bulk "
         "data isn't wired up yet; this is the interim way to scope by area.",
     )
+    correlate_parser.add_argument(
+        "--flag-filter",
+        choices=FLAG_FILTERS,
+        default=DEFAULT_FLAG_FILTER,
+        help="Restrict cells by observation flag (review item A1): 'all' "
+        "(default) keeps every cell; 'exclude_estimated' drops "
+        "estimated/forecast/imputed cells; 'official_only' keeps only "
+        "official (or unflagged pre-flag-era) cells. Requires a cache built "
+        "with flag tracking (faostat-corr build) for anything but 'all'.",
+    )
 
     export_store_parser = subparsers.add_parser(
         "export-store",
@@ -529,6 +550,7 @@ def main(argv: list[str] | None = None) -> None:
             year_from=args.year_from,
             year_to=args.year_to,
             area_codes=read_area_codes_csv(args.areas_file) if args.areas_file else None,
+            flag_filter=args.flag_filter,
         )
     elif args.command == "export-store":
         export_store(out=args.out, config_hash=args.config_hash)

@@ -2,6 +2,20 @@
 
 All notable changes to this project are recorded here. Versions follow [Semantic Versioning](https://semver.org/); dates are in UTC.
 
+## 0.5.0 - Observation flags
+
+No coefficients change for an *existing* configuration's stored rows in this release - `flag_filter` defaults to `"all"` (every cell kept), which is exactly the pre-0.5.0 behaviour, so a re-run of an unchanged CLI invocation or app configuration reproduces the same result. The one schema addition (`flag_filter`) is `NULL` on rows written before this release, the same treatment every prior provenance column has had.
+
+### Added
+
+- **Observation flags (review item A1).** FAOSTAT tags every reported cell with a one-letter flag recording its provenance (`A` official, `E`/`F`/`I` estimated/forecast/imputed, and others - `B`/`L`/`M`/`O`/`P`/`Q`/`U`/`X`, new `transform/flags.py` for the full table and classification reasoning). A correlation pooled across all of these can partly restate how FAO derives one series from another (e.g. production from an assumed yield) rather than reflect genuine co-movement. `--flag-filter {all,exclude_estimated,official_only}` (CLI, default `all`) and a matching sidebar select (every app page) now narrow a build or a live query to official cells only, or to everything except estimated/forecast/imputed cells - wired through the same row-filter pattern as `filter_by_year_range`/`filter_by_area_codes` (`app/rebuild.py`'s both functions, `Home.py`'s `_load_raw`), `compute_config_hash`, and a new `flag_filter` store column.
+- **`official_share` diagnostic.** The explorer's ranked list now shows, for each candidate, the share of its raw-level pairwise-complete overlap with the target that is flagged official on both sides (`engine.correlate.official_share_one_vs_all`, the same masked-matrix-product style as `masked_pearson_cross`; `transform.wide.build_official_matrix` builds the aligned indicator). A high `r` alongside a low `official_share` is the scenario review item A1 exists to surface.
+- The API fetch path (`access/fetcher.py`) now requests and retains the Flag column (`show_flags=True`, previously never requested at all - the bulk-download path already carried it but discarded it); a fetched or cached domain predating this change has no Flag column, and `flag_filter="all"` (the default) stays a no-op against it, while any other setting raises a clear error naming the fix (`faostat-corr build`/`refresh` to repopulate it).
+
+### Fixed
+
+Nothing in this release addresses a previously incorrect result; the addition is a new configuration axis, off by default. One assumption is explicitly flagged rather than confirmed: this environment's network policy blocked reaching FAOSTAT directly throughout, so the exact API response's Flag column *label* is inferred (matching the bulk path's confirmed header, `"Flag"`) rather than live-verified against a real API call - `access/fetcher._normalize_flag_column` raises a clear error naming the columns actually present if this assumption turns out wrong, rather than silently mis-tagging data.
+
 ## 0.4.0 - Workflow features
 
 No coefficients change in this release for any *existing* build: every addition is a new engine module, explorer capability, or CLI command layered on top of the same correlation engine. A store built under 0.3.0 opens and reads normally; the one schema addition (`year_from`/`year_to`/`area_scope`) is `NULL` on rows written before this release, the same treatment every prior provenance column has had. Area-*group* membership (regions, income groups) from FAOSTAT's own API/bulk data is **not** included in this release - the authoritative source needs verifying against live FAOSTAT, which this environment's network policy blocked throughout; a custom area-code CSV is the interim substitute (see "Region and year scoping" below).

@@ -28,6 +28,7 @@ from faostat_corr.transform.filters import (
     filter_by_year_range,
     read_area_codes_csv,
 )
+from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER, FLAG_FILTERS, filter_by_flag
 from faostat_corr.transform.standardize import standardize_columns
 from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORMS
 
@@ -52,6 +53,7 @@ def _registry(
     year_from: int | None = None,
     year_to: int | None = None,
     area_codes: tuple[str, ...] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
 ) -> pd.DataFrame:
     try:
         raw = load_raw_multi([domain_code])
@@ -59,6 +61,7 @@ def _registry(
         return pd.DataFrame()
     raw = filter_by_area_codes(raw, area_codes)
     raw = filter_by_year_range(raw, year_from, year_to)
+    raw = filter_by_flag(raw, flag_filter)
     return build_variable_registry(raw)
 
 
@@ -73,12 +76,13 @@ def _standardized_matrix(
     year_from: int | None = None,
     year_to: int | None = None,
     area_codes: tuple[str, ...] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
 ):
     """Reuses the same rebuild + standardise pipeline the Leaderboard scatter
     and `faostat-corr correlate` use (app/rebuild.py, transform/standardize.py)
     so the heatmap applies the identical aggregate-exclusion, coverage,
-    winsorisation, and year/area scope (review item B4) as the rest of the
-    app, rather than a page-specific variant."""
+    winsorisation, and year/area/flag scope (review items B4/A1) as the rest
+    of the app, rather than a page-specific variant."""
     transformed, variables, _ = rebuild_transformed_matrix(
         [domain_code],
         exclude_aggregates=exclude_aggregates,
@@ -89,6 +93,7 @@ def _standardized_matrix(
         year_from=year_from,
         year_to=year_to,
         area_codes=list(area_codes) if area_codes else None,
+        flag_filter=flag_filter,
     )
     return standardize_columns(transformed, variables)
 
@@ -155,7 +160,17 @@ if areas_file is not None:
     else:
         st.sidebar.caption(f"{len(area_codes)} area code(s) loaded from the uploaded file.")
 
-registry = _registry(domain, year_from, year_to, area_codes)
+flag_filter = st.sidebar.selectbox(
+    "Observation flag filter",
+    FLAG_FILTERS,
+    index=FLAG_FILTERS.index(DEFAULT_FLAG_FILTER),
+    help="Restrict which cells count towards a correlation, by FAOSTAT's own "
+    "observation flag (review item A1): 'all' (default) keeps every cell; "
+    "'exclude_estimated' drops estimated/forecast/imputed cells; "
+    "'official_only' keeps only official (or unflagged pre-flag-era) cells.",
+)
+
+registry = _registry(domain, year_from, year_to, area_codes, flag_filter)
 if registry.empty:
     st.error(f"No cached raw data for domain {domain!r} under the active scope.")
     st.stop()
@@ -192,6 +207,7 @@ try:
         year_from,
         year_to,
         area_codes,
+        flag_filter,
     )
 except FileNotFoundError as exc:
     st.error(str(exc))
@@ -219,6 +235,8 @@ if year_from is not None or year_to is not None:
     scope_bits.append(f"years {year_from or 'any'}-{year_to or 'any'}")
 if area_codes:
     scope_bits.append(f"{len(area_codes)} custom area(s)")
+if flag_filter != DEFAULT_FLAG_FILTER:
+    scope_bits.append(f"flags: {flag_filter}")
 scope_suffix = f", scope = **{', '.join(scope_bits)}**" if scope_bits else ""
 
 st.caption(
@@ -290,6 +308,7 @@ config = {
     "year_from": year_from,
     "year_to": year_to,
     "area_codes (custom scope)": list(area_codes) if area_codes else "(none - all areas)",
+    "flag_filter": flag_filter,
     "transform": transform,
     "method": method,
     "winsorize": winsorize,

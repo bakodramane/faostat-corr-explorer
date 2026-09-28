@@ -26,7 +26,11 @@ from faostat_corr.app.rebuild import rebuild_pair_series, rebuild_standardized_m
 from faostat_corr.engine.backtest import DEFAULT_SEED as BACKTEST_SEED
 from faostat_corr.engine.backtest import HOLDOUT_SCHEMES as BACKTEST_HOLDOUT_SCHEMES
 from faostat_corr.engine.backtest import run_backtest
-from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, one_vs_all_ranked
+from faostat_corr.engine.correlate import (
+    DEFAULT_MIN_OVERLAP,
+    official_share_one_vs_all,
+    one_vs_all_ranked,
+)
 from faostat_corr.engine.country_spread import (
     MIN_COUNTRY_YEARS,
     TOP_N_CANDIDATES,
@@ -52,8 +56,9 @@ from faostat_corr.transform.filters import (
     filter_by_year_range,
     read_area_codes_csv,
 )
+from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER, FLAG_FILTERS, filter_by_flag
 from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORMS, lag_matrix
-from faostat_corr.transform.wide import build_wide_matrix
+from faostat_corr.transform.wide import build_official_matrix, build_wide_matrix
 
 METHODS = ("pearson", "spearman")
 STALE_WARNING_HOURS = 24.0
@@ -79,12 +84,14 @@ def _load_raw(
     year_from: int | None = None,
     year_to: int | None = None,
     area_codes: tuple[str, ...] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
 ) -> pd.DataFrame:
     raw = load_raw_multi(domains)
     if exclude_aggregates:
         raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
     raw = filter_by_area_codes(raw, area_codes)
     raw = filter_by_year_range(raw, year_from, year_to)
+    raw = filter_by_flag(raw, flag_filter)
     return filter_by_variable_coverage(raw, min_variable_coverage)
 
 
@@ -96,9 +103,18 @@ def _registry(
     year_from: int | None = None,
     year_to: int | None = None,
     area_codes: tuple[str, ...] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
 ) -> pd.DataFrame:
     return build_variable_registry(
-        _load_raw(domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes)
+        _load_raw(
+            domains,
+            exclude_aggregates,
+            min_variable_coverage,
+            year_from,
+            year_to,
+            area_codes,
+            flag_filter,
+        )
     )
 
 
@@ -119,6 +135,7 @@ def _standardized_matrix(
     year_from: int | None = None,
     year_to: int | None = None,
     area_codes: tuple[str, ...] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
 ):
     return rebuild_standardized_matrix(
         domains,
@@ -130,6 +147,7 @@ def _standardized_matrix(
         year_from=year_from,
         year_to=year_to,
         area_codes=list(area_codes) if area_codes else None,
+        flag_filter=flag_filter,
     )
 
 
@@ -141,6 +159,7 @@ def _raw_matrix(
     year_from: int | None = None,
     year_to: int | None = None,
     area_codes: tuple[str, ...] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
 ):
     """The wide matrix in raw levels - no transform, no winsorisation - for
     gap_coverage (review item B1) and the backtest section (review item
@@ -148,12 +167,28 @@ def _raw_matrix(
     or level, not whatever a transform happens to leave non-NaN there.
     Built from the same filtered raw data _standardized_matrix's pipeline
     uses (same domains/exclude_aggregates/min_variable_coverage/year and
-    area scope), so its variable set is a superset of standardized_variables
-    (standardize_columns can drop columns; nothing upstream of it does) and
-    its observation_keys line up with the rest of the page's."""
-    return build_wide_matrix(
-        _load_raw(domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes)
+    area scope, and now flag_filter), so its variable set is a superset of
+    standardized_variables (standardize_columns can drop columns; nothing
+    upstream of it does) and its observation_keys line up with the rest of
+    the page's.
+
+    Also returns the cell-aligned official-flag indicator
+    (transform.wide.build_official_matrix, review item A1) for
+    official_share_one_vs_all - built alongside the wide matrix, from the
+    same filtered raw DataFrame, rather than as a separate cache entry,
+    since it must share the wide matrix's exact missingness pattern."""
+    filtered = _load_raw(
+        domains,
+        exclude_aggregates,
+        min_variable_coverage,
+        year_from,
+        year_to,
+        area_codes,
+        flag_filter,
     )
+    wide = build_wide_matrix(filtered)
+    official = build_official_matrix(filtered, wide)
+    return wide, official
 
 
 cached_domains = list_cached_domains()
@@ -197,6 +232,18 @@ if areas_file is not None:
         st.sidebar.error(f"Couldn't read area codes from that file: {exc}")
     else:
         st.sidebar.caption(f"{len(area_codes)} area code(s) loaded from the uploaded file.")
+
+flag_filter = st.sidebar.selectbox(
+    "Observation flag filter",
+    FLAG_FILTERS,
+    index=FLAG_FILTERS.index(DEFAULT_FLAG_FILTER),
+    help="Restrict which cells count towards a correlation, by FAOSTAT's own "
+    "observation flag (review item A1): 'all' (default) keeps every cell; "
+    "'exclude_estimated' drops estimated/forecast/imputed cells; "
+    "'official_only' keeps only official (or unflagged pre-flag-era) cells. "
+    "A correlation partly driven by how FAO estimates one series from "
+    "another looks weaker, or vanishes, once those cells are excluded.",
+)
 
 st.sidebar.header("Configuration")
 transform = st.sidebar.selectbox(
@@ -252,6 +299,8 @@ if year_from is not None or year_to is not None:
     scope_bits.append(f"years {year_from or 'any'}-{year_to or 'any'}")
 if area_codes:
     scope_bits.append(f"{len(area_codes)} custom area(s)")
+if flag_filter != DEFAULT_FLAG_FILTER:
+    scope_bits.append(f"flags: {flag_filter}")
 scope_suffix = f", **scope = {', '.join(scope_bits)}**" if scope_bits else ""
 st.info(
     f"Active configuration: **domains = {', '.join(domains)}**, "
@@ -269,9 +318,16 @@ try:
         year_from,
         year_to,
         area_codes,
+        flag_filter,
     )
     registry = _registry(
-        domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes
+        domains,
+        exclude_aggregates,
+        min_variable_coverage,
+        year_from,
+        year_to,
+        area_codes,
+        flag_filter,
     )
 except FileNotFoundError as exc:
     st.error(str(exc))
@@ -391,8 +447,14 @@ if target is not None:
     # Joined by variable_id rather than position: standardize_columns can
     # drop zero-variance columns, so the raw matrix's column order isn't
     # guaranteed to match standardized_variables'.
-    raw = _raw_matrix(
-        domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes
+    raw, official = _raw_matrix(
+        domains,
+        exclude_aggregates,
+        min_variable_coverage,
+        year_from,
+        year_to,
+        area_codes,
+        flag_filter,
     )
     raw_target_index = raw.variables.index(target)
     gap_df = gap_coverage(raw.values, raw_target_index, raw.observation_keys)
@@ -402,6 +464,26 @@ if target is not None:
         on="variable_id",
         how="left",
     )
+    # official_share (review item A1): the share of each candidate's raw-level
+    # pairwise-complete overlap with the target that is flagged "official" on
+    # both sides - computed on raw levels (like gap_coverage above), since a
+    # Flag describes a single raw observation, not a transformed value; for a
+    # differenced transform (logdiff etc.) this is a proxy for the cells
+    # actually feeding `ranked`'s own r, not an exact match (build_official_matrix's
+    # own docstring). A candidate with a strong r but a low official_share is
+    # the scenario A1 exists to surface - part of that correlation may just
+    # restate an FAO derivation rule, not genuine co-movement; flag_filter in
+    # the sidebar is the direct way to check whether r survives under
+    # official_only.
+    official_share_df = pd.DataFrame(
+        {
+            "variable_id": raw.variables,
+            "official_share": official_share_one_vs_all(
+                raw.values, official, raw_target_index, min_overlap=int(min_overlap)
+            ),
+        }
+    )
+    ranked = ranked.merge(official_share_df, on="variable_id", how="left")
     # A heuristic ranking aid (review item B1), not a validated score: a
     # candidate that is both well correlated and well populated where the
     # target is missing ranks higher than one that is only one or the
@@ -446,7 +528,8 @@ if target is not None:
 
     display_columns = [
         "label", "r", "n", "n_areas", "n_years", "year_min", "year_max",
-        "ci_lower", "ci_upper", "bh_significant", "target_missing_n",
+        "ci_lower", "ci_upper", "bh_significant", "official_share",
+        "target_missing_n",
         "gap_fill_n", "gap_fill_share", "gap_fill_recent_share",
         "imputation_score", "relationship",
         "median_r", "iqr_r", "same_sign_share", "n_countries",
@@ -523,6 +606,7 @@ if target is not None:
         "year_from": year_from,
         "year_to": year_to,
         "area_codes (custom scope)": list(area_codes) if area_codes else "(none - all areas)",
+        "flag_filter": flag_filter,
         "candidate lag (years)": lag,
         "transform": transform,
         "method": method,
@@ -542,6 +626,7 @@ if target is not None:
         "year_min / year_max": "Earliest/latest year in the overlap.",
         "ci_lower / ci_upper": "95% CI for r (Fisher z-transform, n_eff=n_areas); blank where n_areas<=3.",
         "bh_significant": "Benjamini-Hochberg flag at 5% FDR across this list - a screening aid, not a confirmatory result.",
+        "official_share": "Share of the raw-level overlap flagged 'official' on both sides - low alongside a high r means the correlation may partly restate an FAO estimation rule; see the flag_filter sidebar setting.",
         "target_missing_n": "Eligible cells (this target's own countries/years) where the target is missing.",
         "gap_fill_n / gap_fill_share": "Of those, how many/what share this candidate is present for.",
         "gap_fill_recent_share": "The same share over the cache's most recent 5 years.",
@@ -664,6 +749,7 @@ if target is not None:
             year_from=year_from,
             year_to=year_to,
             area_codes=list(area_codes) if area_codes else None,
+            flag_filter=flag_filter,
         )
     except ValueError:
         st.warning(
@@ -691,6 +777,7 @@ if target is not None:
             method="pearson", winsorize=winsorize,
             year_from=year_from, year_to=year_to,
             area_codes=list(area_codes) if area_codes else None,
+            flag_filter=flag_filter,
         )
         exact_r = exact_spearman(scatter_dataframe(raw_a, raw_b, raw_keys))
         st.caption(
@@ -704,6 +791,7 @@ if target is not None:
         method="pearson", winsorize=0.0,
         year_from=year_from, year_to=year_to,
         area_codes=list(area_codes) if area_codes else None,
+        flag_filter=flag_filter,
     )
 
     # Residual-based validation (review item B5): a robust fit flags the

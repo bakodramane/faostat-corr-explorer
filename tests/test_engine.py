@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from faostat_corr.engine.correlate import (
     correlate_one_vs_all,
     count_distinct_groups_in_overlap,
     masked_pearson,
+    official_share_one_vs_all,
     one_vs_all_ranked,
     overlap_year_range,
 )
@@ -203,3 +205,56 @@ def test_one_vs_all_ranked_includes_overlap_and_significance_columns():
     assert not np.isnan(row["ci_lower"]) and not np.isnan(row["ci_upper"])
     assert row["ci_lower"] < row["r"] < row["ci_upper"]
     assert bool(row["bh_significant"]) is True
+
+
+# --- official_share (review item A1) ----------------------------------------
+
+
+def test_official_share_one_vs_all_all_official_gives_share_one():
+    matrix = np.array(
+        [[1.0, 2.0, 3.0], [2.0, 3.0, 1.0], [3.0, 1.0, 2.0], [4.0, 4.0, 4.0]], dtype=np.float32
+    )
+    official = np.ones_like(matrix, dtype=np.float32)
+
+    share = official_share_one_vs_all(matrix, official, target_index=0, min_overlap=1)
+
+    # column 0 is the target itself; columns 1/2 both fully official.
+    np.testing.assert_allclose(share[1:], 1.0)
+
+
+def test_official_share_one_vs_all_reflects_mixed_flags():
+    """A candidate column half official, half not (in its overlap with the
+    target) should read close to 0.5, not 0 or 1 - the diagnostic review
+    item A1 exists for."""
+    n = 10
+    matrix = np.arange(n * 2, dtype=np.float32).reshape(n, 2)
+    official = np.ones_like(matrix, dtype=np.float32)
+    # Candidate column (index 1) official for the first half of rows only;
+    # target column (index 0) fully official throughout.
+    official[n // 2 :, 1] = 0.0
+
+    share = official_share_one_vs_all(matrix, official, target_index=0, min_overlap=1)
+
+    assert share[1] == pytest.approx(0.5)
+
+
+def test_official_share_one_vs_all_nan_below_min_overlap():
+    matrix = np.array([[1.0, np.nan], [2.0, np.nan], [3.0, 5.0]], dtype=np.float32)
+    official = np.ones_like(matrix, dtype=np.float32)
+
+    share = official_share_one_vs_all(matrix, official, target_index=0, min_overlap=2)
+
+    assert np.isnan(share[1])  # only 1 shared cell, below min_overlap=2
+
+
+def test_official_share_one_vs_all_treats_missing_official_data_as_zero():
+    """NaN in `official_matrix` (no Flag data for that cell, e.g. a cache
+    predating flag tracking) must count as "not official", not be excluded
+    from the overlap count entirely - `n` still comes from `matrix`'s own
+    presence, unaffected by `official_matrix`."""
+    matrix = np.array([[1.0, 2.0], [2.0, 3.0], [3.0, 4.0]], dtype=np.float32)
+    official = np.array([[1.0, np.nan], [1.0, np.nan], [1.0, np.nan]], dtype=np.float32)
+
+    share = official_share_one_vs_all(matrix, official, target_index=0, min_overlap=1)
+
+    assert share[1] == pytest.approx(0.0)
