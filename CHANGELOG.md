@@ -2,6 +2,18 @@
 
 All notable changes to this project are recorded here. Versions follow [Semantic Versioning](https://semver.org/); dates are in UTC.
 
+## 0.5.1 - Area-group scoping
+
+No coefficients change for an *existing* build in this release - area-group scoping is a new way to *produce* an `area_codes` list, which every pipeline already accepted from a plain custom-list CSV; a build that never used it is unaffected.
+
+### Added
+
+- **Area-group membership (review item B4, closing the remaining 3.2 gap).** `--area-group-file PATH --area-group NAME_OR_CODE` (CLI, mutually exclusive with `--areas-file`) and a second "Named region/group" option in every app page's Area scope control resolve a named region, income group, or other FAO-defined group to its member area codes from an uploaded FAOSTAT Country-Group CSV ("Country Group Code"/"Country Group"/"Country Code" columns - the schema FAO publishes this membership under, confirmed directly by the maintainer since this environment's network policy blocks fetching or verifying it live). New `transform.filters.area_codes_for_group`/`list_area_groups`. Implemented as *resolving a group to its member codes*, not a separate filter - the resolved list flows into the same `area_codes` parameter every pipeline (`compute_config_hash`, the store, `app/rebuild.py`, `cli.correlate`) already accepted from a custom-code CSV, so nothing downstream needed to change. Supplied by upload rather than bundled or auto-fetched, for the same network-access reason as the CSV path it extends.
+
+### Fixed
+
+One bug was caught and fixed while building this: the error path for an unmatched group name re-read `path_or_buffer` a second time to list the groups actually available, which fails against a file-like buffer (an uploaded file, an `io.StringIO`) whose read cursor doesn't reset itself after the first read - it raised an unrelated "No columns to parse from file" pandas error instead of naming the groups present. Fixed by building that message from the already-parsed frame instead of re-reading the source. Caught by a regression test before ever reaching the app, not a previously shipped defect.
+
 ## 0.5.0 - Observation flags
 
 No coefficients change for an *existing* configuration's stored rows in this release - `flag_filter` defaults to `"all"` (every cell kept), which is exactly the pre-0.5.0 behaviour, so a re-run of an unchanged CLI invocation or app configuration reproduces the same result. The one schema addition (`flag_filter`) is `NULL` on rows written before this release, the same treatment every prior provenance column has had.

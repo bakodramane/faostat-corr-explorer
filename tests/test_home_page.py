@@ -203,6 +203,10 @@ def test_home_page_custom_area_scope_narrows_observations(monkeypatch, tmp_path)
     assert not at.exception
     unscoped_n = _observation_count(at)
 
+    area_scope_radio = next(r for r in at.sidebar.radio if r.label == "Area scope")
+    area_scope_radio.set_value("Custom area-code list").run(timeout=30)
+    assert not at.exception
+
     uploader = next(fu for fu in at.sidebar.file_uploader if "Custom area scope" in fu.label)
     uploader.set_value(("areas.csv", b"Area Code\n2\n3\n", "text/csv")).run(timeout=30)
     assert not at.exception
@@ -210,6 +214,41 @@ def test_home_page_custom_area_scope_narrows_observations(monkeypatch, tmp_path)
     scoped_n = _observation_count(at)
     assert scoped_n < unscoped_n
     assert "2 area code(s) loaded" in " ".join(c.value for c in at.sidebar.caption)
+    assert "2 custom area(s)" in " ".join(c.value for c in at.info)
+
+
+def test_home_page_named_region_scope_narrows_observations(monkeypatch, tmp_path):
+    """review item B4, closing the area-*group* gap: uploading a FAOSTAT
+    Country-Group CSV and picking a region from the resulting selectbox must
+    resolve to that region's member area codes and narrow the loaded matrix,
+    the same way the plain custom-area-code-list path already does."""
+    _seed_qcl_only(monkeypatch, tmp_path)
+
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+    unscoped_n = _observation_count(at)
+
+    area_scope_radio = next(r for r in at.sidebar.radio if r.label == "Area scope")
+    area_scope_radio.set_value("Named region/group").run(timeout=30)
+    assert not at.exception
+
+    group_csv = (
+        '"Country Group Code","Country Group","Country Code","Country","ISO2","ISO3"\n'
+        '5100,"Test Region",2,"Country2","C2","CC2"\n'
+        '5100,"Test Region",3,"Country3","C3","CC3"\n'
+    ).encode()
+    uploader = next(fu for fu in at.sidebar.file_uploader if "Country-Group CSV" in fu.label)
+    uploader.set_value(("groups.csv", group_csv, "text/csv")).run(timeout=30)
+    assert not at.exception
+
+    group_select = next(sb for sb in at.sidebar.selectbox if sb.label == "Group")
+    assert list(group_select.options) == ["Test Region"]
+    # Already the only (and therefore selected) option - no .set_value needed.
+
+    scoped_n = _observation_count(at)
+    assert scoped_n < unscoped_n
+    assert "2 area code(s) in" in " ".join(c.value for c in at.sidebar.caption)
     assert "2 custom area(s)" in " ".join(c.value for c in at.info)
 
 

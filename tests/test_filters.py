@@ -3,12 +3,15 @@ from __future__ import annotations
 import io
 
 import pandas as pd
+import pytest
 
 from faostat_corr.transform.filters import (
+    area_codes_for_group,
     exclude_aggregate_areas,
     filter_by_area_codes,
     filter_by_variable_coverage,
     filter_by_year_range,
+    list_area_groups,
     read_area_codes_csv,
 )
 
@@ -150,3 +153,89 @@ def test_read_area_codes_csv_accepts_a_file_like_buffer():
     buffer = io.StringIO("Area Code\n2\n3\n")
     codes = read_area_codes_csv(buffer)
     assert codes == ["2", "3"]
+
+
+# --- Area-*group* scoping (review item B4, closing the remaining gap) ------
+#
+# Schema confirmed directly by the maintainer (this environment cannot reach
+# FAOSTAT to verify it live): "Country Group Code","Country Group","Country
+# Code","Country","ISO2","ISO3" - one row per (group, member country) pair,
+# a country legitimately repeated across several groups.
+
+_COUNTRY_GROUP_CSV = (
+    '"Country Group Code","Country Group","Country Code","Country","ISO2","ISO3"\n'
+    '5100,"Africa",4,"Algeria","DZ","DZA"\n'
+    '5100,"Africa",7,"Angola","AO","AGO"\n'
+    '5200,"Americas",21,"Brazil","BR","BRA"\n'
+    '5300,"Asia",100,"India","IN","IND"\n'
+    '5400,"Europe",103,"Italy","IT","ITA"\n'
+    '5817,"Low Income Food Deficit Countries",116,"Cambodia","KH","KHM"\n'
+    '5000,"World",4,"Algeria","DZ","DZA"\n'
+    '5000,"World",100,"India","IN","IND"\n'
+)
+
+
+def test_area_codes_for_group_matches_by_name_case_insensitively():
+    codes = area_codes_for_group(io.StringIO(_COUNTRY_GROUP_CSV), "africa")
+    assert set(codes) == {"4", "7"}
+
+
+def test_area_codes_for_group_matches_by_code():
+    codes = area_codes_for_group(io.StringIO(_COUNTRY_GROUP_CSV), "5100")
+    assert set(codes) == {"4", "7"}
+
+
+def test_area_codes_for_group_strips_whitespace():
+    codes = area_codes_for_group(io.StringIO(_COUNTRY_GROUP_CSV), "  Africa  ")
+    assert set(codes) == {"4", "7"}
+
+
+def test_area_codes_for_group_a_country_can_belong_to_several_groups():
+    """India (100) sits under both "Asia" and "World" in the fixture - each
+    group lookup must return only its own members, not conflate the two."""
+    asia = area_codes_for_group(io.StringIO(_COUNTRY_GROUP_CSV), "Asia")
+    world = area_codes_for_group(io.StringIO(_COUNTRY_GROUP_CSV), "World")
+    assert set(asia) == {"100"}
+    assert set(world) == {"4", "100"}
+
+
+def test_area_codes_for_group_raises_with_available_groups_on_no_match():
+    with pytest.raises(ValueError, match="Oceania"):
+        area_codes_for_group(io.StringIO(_COUNTRY_GROUP_CSV), "Oceania")
+
+
+def test_area_codes_for_group_raises_error_is_usable_on_a_consumed_buffer():
+    """Regression: the error path must not re-read `path_or_buffer` (a
+    file-like buffer's cursor doesn't reset itself after the first read,
+    which the initial implementation got wrong and failed with an unrelated
+    "No columns to parse from file" pandas error instead of naming the
+    groups actually available)."""
+    buffer = io.StringIO(_COUNTRY_GROUP_CSV)
+    with pytest.raises(ValueError) as exc_info:
+        area_codes_for_group(buffer, "Oceania")
+    assert "Africa" in str(exc_info.value)
+
+
+def test_list_area_groups_reports_one_row_per_distinct_group():
+    groups = list_area_groups(io.StringIO(_COUNTRY_GROUP_CSV))
+
+    assert set(groups["group_name"]) == {
+        "Africa", "Americas", "Asia", "Europe",
+        "Low Income Food Deficit Countries", "World",
+    }
+    africa_row = groups.loc[groups["group_name"] == "Africa"].iloc[0]
+    assert africa_row["member_count"] == 2
+    world_row = groups.loc[groups["group_name"] == "World"].iloc[0]
+    assert world_row["member_count"] == 2
+
+
+def test_area_codes_for_group_missing_area_code_column_raises_key_error():
+    buffer = io.StringIO('"Country Group Code","Country Group"\n5100,"Africa"\n')
+    with pytest.raises(KeyError):
+        area_codes_for_group(buffer, "Africa")
+
+
+def test_area_codes_for_group_missing_group_columns_raises_key_error():
+    buffer = io.StringIO('"Country Code","Country"\n4,"Algeria"\n')
+    with pytest.raises(KeyError):
+        area_codes_for_group(buffer, "Africa")

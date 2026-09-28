@@ -44,6 +44,7 @@ from faostat_corr.storage.correlation_store import (
 from faostat_corr.storage.registry import build_area_registry, build_variable_registry
 from faostat_corr.transform.filters import (
     DEFAULT_MIN_VARIABLE_COVERAGE,
+    area_codes_for_group,
     exclude_aggregate_areas,
     filter_by_area_codes,
     filter_by_variable_coverage,
@@ -492,8 +493,22 @@ def main(argv: list[str] | None = None) -> None:
         help="Path to a CSV of area codes (a column named 'Area Code', or a "
         "bare single-column list) to restrict the build to a custom set of "
         "areas (review item B4) - e.g. a region or country group exported "
-        "from elsewhere. Area-group membership from FAOSTAT's own API/bulk "
-        "data isn't wired up yet; this is the interim way to scope by area.",
+        "from elsewhere. Mutually exclusive with --area-group/--area-group-file.",
+    )
+    correlate_parser.add_argument(
+        "--area-group-file",
+        default=None,
+        help="Path to a FAOSTAT Country-Group CSV ('Country Group Code', "
+        "'Country Group', 'Country Code' columns - the file FAO publishes "
+        "region/income-group/special-group membership under) - used with "
+        "--area-group to resolve a named region or group to its member area "
+        "codes (review item B4). Mutually exclusive with --areas-file.",
+    )
+    correlate_parser.add_argument(
+        "--area-group",
+        default=None,
+        help="A group code or name (e.g. 'Africa' or '5100') to look up in "
+        "--area-group-file and scope the build to its member areas.",
     )
     correlate_parser.add_argument(
         "--flag-filter",
@@ -535,6 +550,16 @@ def main(argv: list[str] | None = None) -> None:
             transient_failure_threshold=args.transient_failure_threshold,
         )
     elif args.command == "correlate":
+        if args.areas_file and (args.area_group or args.area_group_file):
+            parser.error("--areas-file is mutually exclusive with --area-group/--area-group-file.")
+        if bool(args.area_group) != bool(args.area_group_file):
+            parser.error("--area-group and --area-group-file must be given together.")
+        if args.areas_file:
+            area_codes = read_area_codes_csv(args.areas_file)
+        elif args.area_group:
+            area_codes = area_codes_for_group(args.area_group_file, args.area_group)
+        else:
+            area_codes = None
         correlate(
             domains=args.domains or ["QCL"],
             transform=args.transform,
@@ -549,7 +574,7 @@ def main(argv: list[str] | None = None) -> None:
             mechanical=args.mechanical,
             year_from=args.year_from,
             year_to=args.year_to,
-            area_codes=read_area_codes_csv(args.areas_file) if args.areas_file else None,
+            area_codes=area_codes,
             flag_filter=args.flag_filter,
         )
     elif args.command == "export-store":

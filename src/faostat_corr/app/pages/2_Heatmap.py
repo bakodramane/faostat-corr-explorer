@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -24,8 +25,10 @@ from faostat_corr.storage.cache import domain_manifest_entry, list_cached_domain
 from faostat_corr.storage.registry import build_variable_registry
 from faostat_corr.transform.filters import (
     DEFAULT_MIN_VARIABLE_COVERAGE,
+    area_codes_for_group,
     filter_by_area_codes,
     filter_by_year_range,
+    list_area_groups,
     read_area_codes_csv,
 )
 from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER, FLAG_FILTERS, filter_by_flag
@@ -137,10 +140,9 @@ exclude_aggregates = st.sidebar.checkbox(
     "Exclude aggregate areas (regions, income groups, World)", value=True
 )
 
-# Year and custom area-code scoping (review item B4) - area-*group*
-# membership from FAOSTAT's own API/bulk data isn't wired up yet (pending
-# verified access to the authoritative source); a custom area-code list is
-# the interim way to scope by area.
+# Year and area scoping (review item B4) - a custom area-code list, or a
+# named region/group resolved from an uploaded FAOSTAT Country-Group CSV
+# (see Home.py's sidebar for the same pattern, documented there in full).
 year_scope_cols = st.sidebar.columns(2)
 year_from = year_scope_cols[0].number_input(
     "Year from", min_value=1900, max_value=2100, value=None, step=1, placeholder="any"
@@ -148,17 +150,43 @@ year_from = year_scope_cols[0].number_input(
 year_to = year_scope_cols[1].number_input(
     "Year to", min_value=1900, max_value=2100, value=None, step=1, placeholder="any"
 )
-areas_file = st.sidebar.file_uploader(
-    "Custom area scope (CSV with an Area Code column) - optional", type=["csv"]
+area_scope_mode = st.sidebar.radio(
+    "Area scope", ("All areas", "Custom area-code list", "Named region/group"), horizontal=True
 )
 area_codes: tuple[str, ...] | None = None
-if areas_file is not None:
-    try:
-        area_codes = tuple(sorted(read_area_codes_csv(areas_file)))
-    except Exception as exc:  # noqa: BLE001 - any parse failure is the user's file, not a bug
-        st.sidebar.error(f"Couldn't read area codes from that file: {exc}")
-    else:
-        st.sidebar.caption(f"{len(area_codes)} area code(s) loaded from the uploaded file.")
+if area_scope_mode == "Custom area-code list":
+    areas_file = st.sidebar.file_uploader(
+        "Custom area scope (CSV with an Area Code column)", type=["csv"]
+    )
+    if areas_file is not None:
+        try:
+            area_codes = tuple(sorted(read_area_codes_csv(areas_file)))
+        except Exception as exc:  # noqa: BLE001 - any parse failure is the user's file, not a bug
+            st.sidebar.error(f"Couldn't read area codes from that file: {exc}")
+        else:
+            st.sidebar.caption(f"{len(area_codes)} area code(s) loaded from the uploaded file.")
+elif area_scope_mode == "Named region/group":
+    group_file = st.sidebar.file_uploader("FAOSTAT Country-Group CSV", type=["csv"])
+    if group_file is not None:
+        group_bytes = group_file.getvalue()
+        try:
+            groups = list_area_groups(io.BytesIO(group_bytes))
+        except Exception as exc:  # noqa: BLE001 - any parse failure is the user's file, not a bug
+            st.sidebar.error(f"Couldn't read groups from that file: {exc}")
+        else:
+            label_col = "group_name" if "group_name" in groups.columns else "group_code"
+            chosen_group = st.sidebar.selectbox(
+                "Group", groups[label_col], help="From the uploaded Country-Group CSV."
+            )
+            if chosen_group is not None:
+                try:
+                    area_codes = tuple(
+                        sorted(area_codes_for_group(io.BytesIO(group_bytes), chosen_group))
+                    )
+                except Exception as exc:  # noqa: BLE001 - a genuine parse/lookup failure
+                    st.sidebar.error(f"Couldn't resolve group {chosen_group!r}: {exc}")
+                else:
+                    st.sidebar.caption(f"{len(area_codes)} area code(s) in {chosen_group!r}.")
 
 flag_filter = st.sidebar.selectbox(
     "Observation flag filter",

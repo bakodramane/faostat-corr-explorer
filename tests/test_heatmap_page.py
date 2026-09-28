@@ -226,6 +226,10 @@ def test_heatmap_page_year_and_area_scope_narrow_n(monkeypatch, tmp_path):
     assert (year_scoped_pairs["n"] < unscoped_n).all()
     assert "years 2010-any" in " ".join(c.value for c in at.caption)
 
+    area_scope_radio = next(r for r in at.sidebar.radio if r.label == "Area scope")
+    area_scope_radio.set_value("Custom area-code list").run(timeout=30)
+    assert not at.exception
+
     uploader = next(fu for fu in at.file_uploader if "Custom area scope" in fu.label)
     uploader.set_value(("areas.csv", b"Area Code\n2\n3\n", "text/csv")).run(timeout=30)
     assert not at.exception

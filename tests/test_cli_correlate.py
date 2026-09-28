@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
 from faostat_corr import cli
 from faostat_corr.storage import correlation_store as correlation_store_module
@@ -251,6 +252,83 @@ def test_correlate_applies_flag_filter_and_narrows_n(monkeypatch, tmp_path):
     scoped = rows.loc[rows["flag_filter"] == "official_only"]
     assert not scoped.empty
     assert scoped["n"].iloc[0] < unscoped_n
+
+
+def test_correlate_via_main_resolves_area_group_to_narrowed_area_codes(monkeypatch, tmp_path):
+    """review item B4 (closing the area-*group* gap): `--area-group-file`
+    plus `--area-group` on the `correlate` subcommand must resolve to the
+    group's member area codes and narrow the build the same way
+    `--areas-file` already does - _sample_raw's two areas are "2"
+    (Afghanistan) and "3" (Albania); scoping to a group containing only "2"
+    must narrow n exactly like test_correlate_applies_area_codes_and_narrows_n
+    does for a plain area-code CSV."""
+    store_path = _seed(monkeypatch, tmp_path)
+    cli.main(
+        [
+            "correlate",
+            "--domain", "QCL",
+            "--transform", "logdiff",
+            "--method", "pearson",
+            "--min-overlap", "1",
+            "--min-variable-coverage", "0",
+            "--include-aggregates",
+            "--top-k", "5",
+            "--block-size", "8",
+            "--mechanical", "tag",
+        ]
+    )
+    group_csv = tmp_path / "country_groups.csv"
+    group_csv.write_text(
+        '"Country Group Code","Country Group","Country Code","Country","ISO2","ISO3"\n'
+        '5100,"Test Region",2,"Afghanistan","AF","AFG"\n'
+    )
+    cli.main(
+        [
+            "correlate",
+            "--domain", "QCL",
+            "--transform", "logdiff",
+            "--method", "pearson",
+            "--min-overlap", "1",
+            "--min-variable-coverage", "0",
+            "--include-aggregates",
+            "--top-k", "5",
+            "--block-size", "8",
+            "--mechanical", "tag",
+            "--area-group-file", str(group_csv),
+            "--area-group", "Test Region",
+        ]
+    )
+
+    conn = correlation_store_module.open_store(store_path)
+    rows = conn.execute("SELECT area_scope, n FROM correlations").fetchdf()
+    conn.close()
+
+    unscoped_n = rows.loc[rows["area_scope"].isna(), "n"].iloc[0]
+    scoped = rows.loc[rows["area_scope"] == "2"]
+    assert not scoped.empty
+    assert scoped["n"].iloc[0] < unscoped_n
+
+
+def test_correlate_via_main_rejects_areas_file_and_area_group_together(monkeypatch, tmp_path):
+    _seed(monkeypatch, tmp_path)
+    group_csv = tmp_path / "country_groups.csv"
+    group_csv.write_text(
+        '"Country Group Code","Country Group","Country Code","Country","ISO2","ISO3"\n'
+        '5100,"Test Region",2,"Afghanistan","AF","AFG"\n'
+    )
+    areas_csv = tmp_path / "areas.csv"
+    areas_csv.write_text("Area Code\n2\n")
+
+    with pytest.raises(SystemExit):
+        cli.main(
+            [
+                "correlate",
+                "--domain", "QCL",
+                "--areas-file", str(areas_csv),
+                "--area-group-file", str(group_csv),
+                "--area-group", "Test Region",
+            ]
+        )
 
 
 def test_mechanical_setting_recorded_on_stored_rows(monkeypatch, tmp_path):
