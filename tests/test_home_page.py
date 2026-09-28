@@ -344,6 +344,36 @@ def test_home_page_per_country_spread_columns_wired_end_to_end(monkeypatch, tmp_
     assert ranked["same_sign_share"].between(0.0, 1.0).all()
 
 
+def test_home_page_candidate_lag_changes_the_ranked_r(monkeypatch, tmp_path):
+    """review item A7, integration check: engine/transform.transforms'
+    lag_matrix has its own unit tests for the shifting maths; this confirms
+    the sidebar's lag selector actually reaches the ranking, and that the
+    target's own column stays unlagged (self-alignment untouched)."""
+    _seed_qcl_only(monkeypatch, tmp_path)
+
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+    _select_target_containing(at, "Production - Wheat")
+
+    ranked_unlagged = at.dataframe[0].value
+    maize_r_unlagged = ranked_unlagged.loc[
+        ranked_unlagged["label"].str.contains("Maize"), "r"
+    ].iloc[0]
+
+    lag_select = next(sb for sb in at.sidebar.selectbox if sb.label == "Candidate lag (years)")
+    lag_select.select(2).run(timeout=30)
+    assert not at.exception
+
+    ranked_lagged = at.dataframe[0].value
+    maize_r_lagged = ranked_lagged.loc[
+        ranked_lagged["label"].str.contains("Maize"), "r"
+    ].iloc[0]
+
+    assert maize_r_lagged != pytest.approx(maize_r_unlagged)
+    assert "Candidate lag = **2 year(s)**" in " ".join(c.value for c in at.caption)
+
+
 def test_home_page_backtest_section_renders_results_for_selected_candidate(monkeypatch, tmp_path):
     """review item B3, integration check: engine/backtest.py's own unit
     tests (tests/test_backtest.py) cover the maths; this confirms the

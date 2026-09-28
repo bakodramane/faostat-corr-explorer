@@ -5,7 +5,12 @@ import pandas as pd
 import pytest
 
 from faostat_corr.engine.correlate import masked_pearson
-from faostat_corr.transform.transforms import apply_transform, rank_transform, winsorize_columns
+from faostat_corr.transform.transforms import (
+    apply_transform,
+    lag_matrix,
+    rank_transform,
+    winsorize_columns,
+)
 
 
 def test_growth_and_diff_handle_a_year_gap():
@@ -274,3 +279,46 @@ def test_winsorize_reduces_outlier_influence_on_pearson_r():
 
     assert abs(raw_r) > abs(clean_r) + 0.2  # the outlier really does dominate raw r
     assert abs(winsorized_r - clean_r) < abs(raw_r - clean_r)
+
+
+# --- lag_matrix (review item A7) --------------------------------------------
+
+
+def test_lag_matrix_shifts_each_area_by_the_given_lag():
+    keys = [("A", y) for y in range(2000, 2005)] + [("B", y) for y in range(2000, 2005)]
+    matrix = np.array([[10.0 + i] for i, _ in enumerate(keys)], dtype=np.float32)
+
+    lagged = lag_matrix(matrix, keys, lag=2)
+
+    # Row for ("A", 2004) should hold ("A", 2002)'s original value.
+    row_2004_a = keys.index(("A", 2004))
+    row_2002_a = keys.index(("A", 2002))
+    assert lagged[row_2004_a, 0] == matrix[row_2002_a, 0]
+
+    # Row for ("A", 2001) has no ("A", 1999) to pull from - NaN.
+    row_2001_a = keys.index(("A", 2001))
+    assert np.isnan(lagged[row_2001_a, 0])
+
+
+def test_lag_matrix_zero_is_a_noop_returning_the_same_object():
+    matrix = np.array([[1.0, 2.0]], dtype=np.float32)
+    assert lag_matrix(matrix, [("A", 2000)], lag=0) is matrix
+
+
+def test_lag_matrix_rejects_negative_lag():
+    matrix = np.array([[1.0]], dtype=np.float32)
+    with pytest.raises(ValueError):
+        lag_matrix(matrix, [("A", 2000)], lag=-1)
+
+
+def test_lag_matrix_never_crosses_areas():
+    """A candidate's lagged value must come from *its own* country's prior
+    year, never a different country's row that happens to sit nearby in the
+    observation index."""
+    keys = [("A", 2000), ("A", 2001), ("B", 2000), ("B", 2001)]
+    matrix = np.array([[1.0], [2.0], [100.0], [200.0]], dtype=np.float32)
+
+    lagged = lag_matrix(matrix, keys, lag=1)
+
+    assert lagged[keys.index(("A", 2001)), 0] == 1.0  # from A/2000, not B's 100
+    assert lagged[keys.index(("B", 2001)), 0] == 100.0  # from B/2000, not A's 2

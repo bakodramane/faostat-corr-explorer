@@ -52,7 +52,7 @@ from faostat_corr.transform.filters import (
     filter_by_year_range,
     read_area_codes_csv,
 )
-from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORMS
+from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORMS, lag_matrix
 from faostat_corr.transform.wide import build_wide_matrix
 
 METHODS = ("pearson", "spearman")
@@ -221,6 +221,16 @@ min_overlap = st.sidebar.number_input(
     value=DEFAULT_MIN_OVERLAP,
     step=1,
 )
+lag = st.sidebar.selectbox(
+    "Candidate lag (years)",
+    [0, 1, 2, 3],
+    help="Correlate the target at year t against each candidate's own "
+    "value at year t - lag (review item A7), for a predictor that might "
+    "lead the target rather than move with it in the same year. Applies "
+    "to the ranked list only - the detail panel below always shows the "
+    "unlagged relationship. Explorer-only: never used for the correlation "
+    "store's own top-K build.",
+)
 min_variable_coverage = st.sidebar.slider(
     "Minimum variable coverage (fill rate)",
     min_value=0.0,
@@ -347,8 +357,19 @@ target = st.selectbox(
 if target is not None:
     target_index = standardized_variables.index(target)
 
+    # Candidate lag (review item A7): every column shifted by `lag` years,
+    # then the target's own column restored to unlagged - so
+    # one_vs_all_ranked (unmodified) correlates the target at year t
+    # against each *candidate's* value at year t - lag, without touching
+    # the target-vs-target self-comparison it already excludes.
+    if lag:
+        lagged_matrix = lag_matrix(standardized, observation_keys, lag)
+        lagged_matrix[:, target_index] = standardized[:, target_index]
+    else:
+        lagged_matrix = standardized
+
     ranked = one_vs_all_ranked(
-        standardized,
+        lagged_matrix,
         standardized_variables,
         labels_lookup,
         target_index,
@@ -435,6 +456,13 @@ if target is not None:
         f"Correlates of: {labels_lookup.get(target, str(target))} "
         f"({transform} / {method})"
     )
+    if lag:
+        st.caption(
+            f"Candidate lag = **{lag} year(s)**: each candidate's own value at "
+            f"year t - {lag} is correlated against the target at year t. The "
+            "detail panel below (scatter, backtest, residuals, per-country "
+            "spread) always shows the unlagged relationship."
+        )
     st.caption(
         f"Target is missing {int(ranked['target_missing_n'].iloc[0]) if len(ranked) else 0:,} "
         "eligible cells (countries where it has any data, years from its own first "
@@ -495,6 +523,7 @@ if target is not None:
         "year_from": year_from,
         "year_to": year_to,
         "area_codes (custom scope)": list(area_codes) if area_codes else "(none - all areas)",
+        "candidate lag (years)": lag,
         "transform": transform,
         "method": method,
         "winsorize": winsorize,

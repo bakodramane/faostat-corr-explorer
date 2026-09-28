@@ -85,18 +85,34 @@ def _log(matrix: np.ndarray) -> np.ndarray:
 
 
 def _previous_year_values(
-    matrix: np.ndarray, observation_keys: list[tuple[str, int]]
+    matrix: np.ndarray, observation_keys: list[tuple[str, int]], lag: int = 1
 ) -> np.ndarray:
-    """For each row (area, year), the matrix row for (area, year - 1), or NaN
-    if that calendar year is absent from the observation index entirely."""
+    """For each row (area, year), the matrix row for (area, year - lag), or
+    NaN if that calendar year is absent from the observation index
+    entirely. `lag` defaults to 1 for the year-on-year transforms below;
+    `lag_matrix` generalises this to an arbitrary lag (review item A7)."""
     row_of_key = {key: i for i, key in enumerate(observation_keys)}
     prev_positions = np.array(
-        [row_of_key.get((area, year - 1), -1) for area, year in observation_keys]
+        [row_of_key.get((area, year - lag), -1) for area, year in observation_keys]
     )
     valid = prev_positions >= 0
     prev_values = np.full(matrix.shape, np.nan, dtype=np.float32)
     prev_values[valid] = matrix[prev_positions[valid]]
     return prev_values
+
+
+def lag_matrix(matrix: np.ndarray, observation_keys: list[tuple[str, int]], lag: int) -> np.ndarray:
+    """Every column shifted so row (area, year) holds the original value at
+    (area, year - lag) - review item A7's candidate-side lag selector,
+    built on the same per-variable previous-year lookup the year-on-year
+    transforms use internally (with `lag` generalised from their fixed 1).
+    `lag=0` returns `matrix` unchanged (not even copied, matching
+    `winsorize_columns`'s own no-op convention at `limit=0`)."""
+    if lag == 0:
+        return matrix
+    if lag < 0:
+        raise ValueError(f"lag must be >= 0; got {lag!r}.")
+    return _previous_year_values(matrix, observation_keys, lag=lag)
 
 
 def _year_over_year(
