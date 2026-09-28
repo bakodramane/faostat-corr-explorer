@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from faostat_corr.app.plotting import recompute_r_n, scatter_dataframe
 from faostat_corr.app.rebuild import (
     rebuild_pair_series,
+    rebuild_standardized_matrix,
     rebuild_transformed_matrix,
 )
 from faostat_corr.engine.topk import build_topk_blocks
@@ -188,6 +190,44 @@ def test_rebuild_transformed_matrix_applies_min_variable_coverage(monkeypatch, t
     thin_variable = ("QCL", "5510", "56")
     assert thin_variable in variables_unfiltered
     assert thin_variable not in variables_filtered
+
+
+def test_rebuild_standardized_matrix_matches_transform_then_standardize_separately(
+    monkeypatch, tmp_path
+):
+    """review item B2: rebuild_standardized_matrix exists purely to bundle
+    rebuild_transformed_matrix + standardize_columns behind one cache
+    boundary for the explorer - this pins down that bundling doesn't change
+    the result versus calling the two steps separately."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _synthetic_qcl_raw()
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    transformed, transformed_variables, transformed_keys = rebuild_transformed_matrix(
+        ["QCL"],
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="logdiff",
+        method="pearson",
+        winsorize=0.01,
+    )
+    expected_standardized, expected_variables = standardize_columns(
+        transformed, transformed_variables
+    )
+
+    standardized, variables, keys = rebuild_standardized_matrix(
+        ["QCL"],
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="logdiff",
+        method="pearson",
+        winsorize=0.01,
+    )
+
+    assert variables == expected_variables
+    assert keys == transformed_keys
+    np.testing.assert_allclose(standardized, expected_standardized, equal_nan=True)
 
 
 # --- Two-variable rebuild path (hardening pass) ---------------------------

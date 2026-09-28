@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+import pytest
+import streamlit as st
+
+streamlit_testing = pytest.importorskip("streamlit.testing.v1")
+AppTest = streamlit_testing.AppTest
+
+from faostat_corr.storage.cache import save_area_registry, save_raw  # noqa: E402
+from faostat_corr.storage.registry import build_area_registry  # noqa: E402
+
+HOME_PATH = Path(__file__).resolve().parents[1] / "src" / "faostat_corr" / "app" / "Home.py"
+
+RAW_COLUMNS = [
+    "Domain Code",
+    "Domain",
+    "Area Code",
+    "Area",
+    "Element Code",
+    "Element",
+    "Item Code",
+    "Item",
+    "Year Code",
+    "Year",
+    "Unit",
+    "Value",
+]
+
+# 5 countries x 16 years - enough (area, year) overlap that logdiff-transform
+# correlations clear the page's default min_overlap=30 without touching the
+# sidebar widget in every test (matches tests/test_heatmap_page.py's own
+# fixture shape).
+_AREAS = [("2", "Country2"), ("3", "Country3"), ("4", "Country4"), ("5", "Country5"), ("6", "Country6")]
+_YEARS = range(2000, 2016)
+
+
+def _qcl_raw() -> pd.DataFrame:
+    """Wheat area harvested and production (an identity pair, review A4) plus
+    an unrelated maize production series, all in QCL."""
+    rows = []
+    for area_code, area_label in _AREAS:
+        for i, year in enumerate(_YEARS):
+            rows.append(
+                [
+                    "QCL", "Crops and livestock products", area_code, area_label,
+                    "5510", "Production", "15", "Wheat", str(year), year, "t",
+                    100.0 + hash((area_code, "15p")) % 50 + i * 10,
+                ]
+            )
+            rows.append(
+                [
+                    "QCL", "Crops and livestock products", area_code, area_label,
+                    "5312", "Area harvested", "15", "Wheat", str(year), year, "ha",
+                    50.0 + hash((area_code, "15a")) % 20 + i * 7,
+                ]
+            )
+            rows.append(
+                [
+                    "QCL", "Crops and livestock products", area_code, area_label,
+                    "5510", "Production", "56", "Maize", str(year), year, "t",
+                    80.0 + hash((area_code, "56p")) % 30 + i * 5,
+                ]
+            )
+    return pd.DataFrame(rows, columns=RAW_COLUMNS)
+
+
+def _rl_raw() -> pd.DataFrame:
+    """A second domain, sharing item code "15" with the same "Wheat" item
+    label as QCL - a genuine same_item pair (review A4) - to exercise
+    cross-domain loading and domain-prefixed labels."""
+    rows = []
+    for area_code, area_label in _AREAS:
+        for i, year in enumerate(_YEARS):
+            rows.append(
+                [
+                    "RL", "Land, Inputs and Sustainability", area_code, area_label,
+                    "5110", "Land area", "15", "Wheat", str(year), year, "ha",
+                    500.0 + hash((area_code, "rl15")) % 100 + i * 3,
+                ]
+            )
+    return pd.DataFrame(rows, columns=RAW_COLUMNS)
+
+
+def _area_codes() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "code": [code for code, _ in _AREAS],
+            "label": [label for _, label in _AREAS],
+            "aggregate_type": ["0"] * len(_AREAS),
+        }
+    )
+
+
+def _patch_data_dir(monkeypatch, tmp_path):
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr("faostat_corr.storage.cache.DATA_DIR", data_dir)
+    monkeypatch.setattr("faostat_corr.storage.cache.RAW_DIR", data_dir / "raw")
+    monkeypatch.setattr("faostat_corr.storage.cache.REGISTRY_DIR", data_dir / "registry")
+    monkeypatch.setattr("faostat_corr.storage.cache.MANIFEST_PATH", data_dir / "manifest.json")
+    # Home.py's _registry/_standardized_matrix are cached (st.cache_data /
+    # st.cache_resource) keyed on their own arguments (domains,
+    # exclude_aggregates, ...), not on which monkeypatched DATA_DIR is
+    # active. Two tests - in this file or another - that seed "QCL" under
+    # the same argument values would otherwise collide: the second test's
+    # AppTest run could silently read the first test's cached matrix,
+    # computed from a different tmp_path's data that may no longer even
+    # exist. Clearing both caches before seeding is what makes each test's
+    # fixture data authoritative regardless of run order or what earlier
+    # tests (in this file or others) cached under the same key.
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    return data_dir
+
+
+def _seed_qcl_only(monkeypatch, tmp_path):
+    _patch_data_dir(monkeypatch, tmp_path)
+    save_raw("QCL", _qcl_raw(), source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+
+def _seed_qcl_and_rl(monkeypatch, tmp_path):
+    _patch_data_dir(monkeypatch, tmp_path)
+    save_raw("QCL", _qcl_raw(), source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+    save_raw("RL", _rl_raw(), source="api")
+    save_area_registry("RL", build_area_registry(_area_codes()))
+
+
+def _select_target_containing(at, needle: str):
+    target_select = next(sb for sb in at.selectbox if sb.label == "Target variable")
+    option = next(o for o in target_select.options if needle in o)
+    target_select.select(option).run(timeout=30)
+    return target_select
+
+
+def test_home_page_defaults_to_qcl_when_present_and_renders(monkeypatch, tmp_path):
+    _seed_qcl_only(monkeypatch, tmp_path)
+
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+
+    assert not at.exception
+    domain_multiselect = next(ms for ms in at.multiselect if "Domains" in ms.label)
+    assert domain_multiselect.value == ["QCL"]
+    assert "MB in memory" in " ".join(c.value for c in at.caption)
+
+
+def test_home_page_element_filter_narrows_target_picker(monkeypatch, tmp_path):
+    _seed_qcl_only(monkeypatch, tmp_path)
+
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+
+    element_select = next(sb for sb in at.selectbox if sb.label == "Element")
+    element_select.select("Area harvested").run(timeout=30)
+    assert not at.exception
+
+    target_select = next(sb for sb in at.selectbox if sb.label == "Target variable")
+    # Only the one QCL area-harvested variable (wheat) should remain.
+    assert len(target_select.options) == 1
+    assert "Area harvested" in target_select.options[0]
+
+
+def test_home_page_item_search_narrows_target_picker(monkeypatch, tmp_path):
+    _seed_qcl_only(monkeypatch, tmp_path)
+
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+
+    item_search = next(ti for ti in at.text_input if ti.label == "Item search")
+    item_search.set_value("maize").run(timeout=30)
+    assert not at.exception
+
+    target_select = next(sb for sb in at.selectbox if sb.label == "Target variable")
+    assert len(target_select.options) == 1
+    assert "Maize" in target_select.options[0]
+
+
+def test_home_page_ranked_labels_are_domain_prefixed(monkeypatch, tmp_path):
+    _seed_qcl_only(monkeypatch, tmp_path)
+
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+
+    _select_target_containing(at, "Area harvested")
+
+    ranked = at.dataframe[0].value
+    assert {"label", "r", "n", "relationship"}.issubset(ranked.columns)
+    assert (ranked["label"].str.startswith("[QCL]")).all()
+
+
+def test_home_page_cross_domain_loads_both_domains(monkeypatch, tmp_path):
+    _seed_qcl_and_rl(monkeypatch, tmp_path)
+
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+
+    domain_multiselect = next(ms for ms in at.multiselect if "Domains" in ms.label)
+    domain_multiselect.set_value(["QCL", "RL"]).run(timeout=30)
+    assert not at.exception
+
+    captions = " ".join(c.value for c in at.caption)
+    assert "across 2 domain(s)" in captions
+
+    _select_target_containing(at, "Area harvested")
+    ranked = at.dataframe[0].value
+    # A cross-domain scope's ranked list can include labels from either
+    # loaded domain, each correctly prefixed.
+    domains_seen = {label[1:label.index("]")] for label in ranked["label"]}
+    assert domains_seen.issubset({"QCL", "RL"})
+
+
+def test_home_page_hide_mechanical_checkbox_hides_identity_pair(monkeypatch, tmp_path):
+    _seed_qcl_only(monkeypatch, tmp_path)
+
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+
+    _select_target_containing(at, "Area harvested")
+
+    hide_checkbox = next(
+        cb for cb in at.sidebar.checkbox if "related by definition" in cb.label
+    )
+    assert hide_checkbox.value is True  # on by default
+
+    ranked_hidden = at.dataframe[0].value
+    assert not ranked_hidden["label"].str.contains("Production - Wheat").any()
+
+    hide_checkbox.set_value(False).run(timeout=30)
+    assert not at.exception
+
+    ranked_shown = at.dataframe[0].value
+    wheat_production_rows = ranked_shown[ranked_shown["label"].str.contains("Production - Wheat")]
+    assert len(wheat_production_rows) == 1
+    assert wheat_production_rows.iloc[0]["relationship"] == "identity"

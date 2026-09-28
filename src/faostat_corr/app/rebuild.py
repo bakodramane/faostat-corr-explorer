@@ -5,6 +5,7 @@ import pandas as pd
 
 from faostat_corr.storage.cache import load_area_registry_multi, load_raw_multi
 from faostat_corr.transform.filters import exclude_aggregate_areas, filter_by_variable_coverage
+from faostat_corr.transform.standardize import standardize_columns
 from faostat_corr.transform.transforms import apply_transform, rank_transform, winsorize_columns
 from faostat_corr.transform.wide import ObservationKey, VariableId, build_wide_matrix
 
@@ -40,6 +41,42 @@ def rebuild_transformed_matrix(
     if method == "spearman":
         transformed = rank_transform(transformed)
     return transformed, wide.variables, wide.observation_keys
+
+
+def rebuild_standardized_matrix(
+    domains: list[str],
+    *,
+    exclude_aggregates: bool,
+    min_variable_coverage: float,
+    transform: str,
+    method: str,
+    winsorize: float = 0.0,
+) -> tuple[np.ndarray, list[VariableId], list[ObservationKey]]:
+    """rebuild_transformed_matrix, then standardize_columns - the exact
+    load -> filter -> transform -> winsorize -> (rank) -> standardise
+    sequence every build path shares (cli.correlate included), wrapped once
+    so the explorer can cache the whole thing as a single unit (review item
+    B2), keyed on its full configuration, rather than recomputing it on
+    every widget interaction. Intended for `st.cache_resource` rather than
+    `st.cache_data`: a multi-domain matrix can reach hundreds of megabytes,
+    and cache_resource returns the same object to every caller instead of
+    cache_data's default deep copy on each cache hit.
+
+    standardize_columns can drop zero-variance or all-missing columns, so
+    the returned variable list may be shorter than rebuild_transformed_matrix's
+    own - observation_keys is unaffected either way, since standardisation
+    only ever drops columns, never rows.
+    """
+    transformed, variables, observation_keys = rebuild_transformed_matrix(
+        domains,
+        exclude_aggregates=exclude_aggregates,
+        min_variable_coverage=min_variable_coverage,
+        transform=transform,
+        method=method,
+        winsorize=winsorize,
+    )
+    standardized, kept_variables = standardize_columns(transformed, variables)
+    return standardized, kept_variables, observation_keys
 
 
 def _pair_row_mask(

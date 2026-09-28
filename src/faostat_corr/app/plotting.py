@@ -87,6 +87,45 @@ def exact_spearman(scatter: pd.DataFrame) -> float:
     return float(ranked_x.corr(ranked_y))
 
 
+def indexed_time_series(
+    values_a: np.ndarray,
+    values_b: np.ndarray,
+    observation_keys: list[tuple[str, int]],
+    area: str,
+) -> pd.DataFrame:
+    """Tidy (year, a_index, b_index) frame for one country, each series
+    indexed to 100 at that country's first year where both are present
+    (review item B2). A target and a candidate predictor are rarely on
+    comparable scales (tonnes against hectares, e.g.), so plotting their raw
+    levels on one axis makes the smaller series look flat; indexing both to
+    a common base year lets their co-movement be compared directly on one
+    chart, without a dual y-axis st.line_chart cannot draw anyway.
+
+    Callers should pass values_a/values_b from rebuild.rebuild_pair_series
+    called with transform="levels" specifically - this shows the country
+    what actually happened to each variable, not whichever transform the
+    page's correlation is currently computed under.
+    """
+    df = pd.DataFrame(
+        {
+            "area": [k[0] for k in observation_keys],
+            "year": [k[1] for k in observation_keys],
+            "a": values_a,
+            "b": values_b,
+        }
+    )
+    df = df.loc[df["area"] == area].dropna(subset=["a", "b"]).sort_values("year")
+    if df.empty:
+        return pd.DataFrame(columns=["year", "a_index", "b_index"])
+
+    base_a = df["a"].iloc[0]
+    base_b = df["b"].iloc[0]
+    df = df.copy()
+    df["a_index"] = df["a"] / base_a * 100.0 if base_a != 0 else np.nan
+    df["b_index"] = df["b"] / base_b * 100.0 if base_b != 0 else np.nan
+    return df[["year", "a_index", "b_index"]].reset_index(drop=True)
+
+
 def cap_variables_for_heatmap(
     variables: list[VariableId],
     coverage: dict[VariableId, int],

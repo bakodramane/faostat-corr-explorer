@@ -2,31 +2,38 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import numpy as np
+import pandas as pd
 import streamlit as st
 
 from faostat_corr.app.export import timestamped_filename, to_csv_bytes, to_excel_bytes
+from faostat_corr.app.plotting import (
+    exact_spearman,
+    indexed_time_series,
+    recompute_r_n,
+    scatter_dataframe,
+)
+from faostat_corr.app.rebuild import rebuild_pair_series, rebuild_standardized_matrix
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, one_vs_all_ranked
 from faostat_corr.engine.relationships import build_relationship_lookup, classify_pair
-from faostat_corr.storage.cache import domain_manifest_entry, load_area_registry, load_raw
+from faostat_corr.storage.cache import (
+    domain_manifest_entry,
+    list_cached_domains,
+    load_area_registry_multi,
+    load_raw_multi,
+)
 from faostat_corr.storage.registry import build_variable_registry
 from faostat_corr.transform.filters import (
     DEFAULT_MIN_VARIABLE_COVERAGE,
     exclude_aggregate_areas,
     filter_by_variable_coverage,
 )
-from faostat_corr.transform.standardize import standardize_columns
-from faostat_corr.transform.transforms import (
-    DEFAULT_WINSORIZE_LIMIT,
-    TRANSFORMS,
-    apply_transform,
-    rank_transform,
-    winsorize_columns,
-)
-from faostat_corr.transform.wide import build_wide_matrix
+from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORMS
 
-DOMAIN = "QCL"
 METHODS = ("pearson", "spearman")
 STALE_WARNING_HOURS = 24.0
+ANY_DOMAIN = "(any)"
+ANY_ELEMENT = "(all elements)"
 
 st.set_page_config(page_title="FAOSTAT Correlation Explorer", layout="wide")
 st.title("FAOSTAT Correlation Explorer")
@@ -37,29 +44,64 @@ st.caption(
 )
 
 
-def _load_raw(domain_code: str, exclude_aggregates: bool, min_variable_coverage: float):
-    raw = load_raw(domain_code)
+def _load_raw(
+    domains: list[str], exclude_aggregates: bool, min_variable_coverage: float
+) -> pd.DataFrame:
+    raw = load_raw_multi(domains)
     if exclude_aggregates:
-        area_registry = load_area_registry(domain_code)
-        raw = exclude_aggregate_areas(raw, area_registry)
+        raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
     return filter_by_variable_coverage(raw, min_variable_coverage)
 
 
-@st.cache_data(show_spinner="Loading and filtering cached domain data...")
-def _load_matrix(domain_code: str, exclude_aggregates: bool, min_variable_coverage: float):
-    return build_wide_matrix(_load_raw(domain_code, exclude_aggregates, min_variable_coverage))
-
-
 @st.cache_data(show_spinner="Loading the variable registry...")
-def _relationship_lookup(domain_code: str, exclude_aggregates: bool, min_variable_coverage: float):
-    """variable_id -> {domain_code, item_code, item, element} for the
-    "Hide pairs related by definition" filter (review item A4). Rebuilds the
-    registry from the same filtered raw data _load_matrix uses, rather than
-    threading it through WideMatrix, which callers already rely on carrying
-    only labels."""
-    raw = _load_raw(domain_code, exclude_aggregates, min_variable_coverage)
-    return build_relationship_lookup(build_variable_registry(raw))
+def _registry(
+    domains: list[str], exclude_aggregates: bool, min_variable_coverage: float
+) -> pd.DataFrame:
+    return build_variable_registry(_load_raw(domains, exclude_aggregates, min_variable_coverage))
 
+
+# st.cache_resource (review item B2), not st.cache_data: a multi-domain
+# matrix can reach hundreds of megabytes, and cache_resource returns the
+# same object to every caller rather than cache_data's default deep copy on
+# every cache hit - the whole point of caching this at all is to make
+# switching the target variable fast without re-running load -> filter ->
+# transform -> winsorize -> standardise on every rerun.
+@st.cache_resource(show_spinner="Loading, transforming, and standardising the selected domains...")
+def _standardized_matrix(
+    domains: list[str],
+    exclude_aggregates: bool,
+    min_variable_coverage: float,
+    transform: str,
+    method: str,
+    winsorize: float,
+):
+    return rebuild_standardized_matrix(
+        domains,
+        exclude_aggregates=exclude_aggregates,
+        min_variable_coverage=min_variable_coverage,
+        transform=transform,
+        method=method,
+        winsorize=winsorize,
+    )
+
+
+cached_domains = list_cached_domains()
+if not cached_domains:
+    st.info(
+        "No cached domains found. Run "
+        "`python -m faostat_corr.cli build --domain QCL` first."
+    )
+    st.stop()
+
+st.sidebar.header("Scope")
+default_domains = ["QCL"] if "QCL" in cached_domains else cached_domains[:1]
+domains = st.sidebar.multiselect(
+    "Domains to include (cross-domain scope)", cached_domains, default=default_domains
+)
+if not domains:
+    st.warning("Select at least one domain to explore.")
+    st.stop()
+domains = sorted(domains)
 
 st.sidebar.header("Configuration")
 transform = st.sidebar.selectbox(
@@ -100,35 +142,44 @@ hide_mechanical = st.sidebar.checkbox(
     value=True,
 )
 
-st.info(f"Active configuration: **transform = {transform}**, **method = {method}**.")
+st.info(
+    f"Active configuration: **domains = {', '.join(domains)}**, "
+    f"**transform = {transform}**, **method = {method}**."
+)
 
 try:
-    wide = _load_matrix(DOMAIN, exclude_aggregates, min_variable_coverage)
+    standardized, standardized_variables, observation_keys = _standardized_matrix(
+        domains, exclude_aggregates, min_variable_coverage, transform, method, winsorize
+    )
+    registry = _registry(domains, exclude_aggregates, min_variable_coverage)
 except FileNotFoundError as exc:
     st.error(str(exc))
     st.stop()
 
 st.caption(
-    f"Loaded {len(wide.variables):,} variables over {len(wide.observation_keys):,} "
-    f"(area, year) observations from the {DOMAIN} cache "
-    f"({'aggregates excluded' if exclude_aggregates else 'aggregates included'})."
+    f"Loaded {len(standardized_variables):,} variables over {len(observation_keys):,} "
+    f"(area, year) observations across {len(domains)} domain(s) "
+    f"({'aggregates excluded' if exclude_aggregates else 'aggregates included'}), "
+    f"{standardized.nbytes / 1e6:.1f} MB in memory."
 )
 
 # Offline/staleness visibility (architecture.md §9): a user looking at a
 # cached build - possibly hours or days old, possibly fetched via bulk
 # fallback rather than the API - should be able to see that plainly rather
-# than assume the dashboard reflects a fresh, API-sourced pull.
-manifest_entry = domain_manifest_entry(DOMAIN)
-if manifest_entry is None:
-    st.warning(
-        f"No manifest entry found for {DOMAIN} - freshness unknown "
-        "(the cache may predate incremental-refresh tracking)."
-    )
-else:
+# than assume the dashboard reflects a fresh, API-sourced pull. Shown once
+# per selected domain, since the scope is no longer a single fixed domain.
+for domain in domains:
+    manifest_entry = domain_manifest_entry(domain)
+    if manifest_entry is None:
+        st.warning(
+            f"No manifest entry found for {domain} - freshness unknown "
+            "(the cache may predate incremental-refresh tracking)."
+        )
+        continue
     pulled_at = datetime.fromisoformat(manifest_entry["pulled_at"])
     age_hours = (datetime.now(timezone.utc) - pulled_at).total_seconds() / 3600
     freshness_message = (
-        f"{DOMAIN} cache last refreshed **{pulled_at:%Y-%m-%d %H:%M UTC}** "
+        f"{domain} cache last refreshed **{pulled_at:%Y-%m-%d %H:%M UTC}** "
         f"({age_hours:.1f}h ago) via **{manifest_entry['source']}**, "
         f"{manifest_entry['rows']:,} rows."
     )
@@ -140,16 +191,46 @@ else:
     else:
         st.caption(freshness_message)
 
-transformed = apply_transform(wide.values, wide.observation_keys, transform)
-transformed = winsorize_columns(transformed, winsorize)
-if method == "spearman":
-    transformed = rank_transform(transformed)
-standardized, standardized_variables = standardize_columns(transformed, wide.variables)
+# Labels carry the domain code (review item B2), e.g. "[QCL] Production -
+# Wheat (t)" - essential once the scope can span more than one domain, where
+# the same element/item label can otherwise appear for several domains at
+# once with nothing to tell them apart.
+labels_lookup = {
+    vid: f"[{domain_code}] {label}"
+    for vid, domain_code, label in zip(
+        registry["variable_id"], registry["domain_code"], registry["label"]
+    )
+}
+element_lookup = dict(zip(registry["variable_id"], registry["element"]))
+item_lookup = dict(zip(registry["variable_id"], registry["item"]))
+relationship_lookup = build_relationship_lookup(registry)
+
+st.subheader("Find a target variable")
+filter_cols = st.columns(3)
+filter_domain = filter_cols[0].selectbox("Domain", [ANY_DOMAIN, *domains])
+elements_available = sorted(
+    {element_lookup.get(v, "") for v in standardized_variables} - {""}
+)
+filter_element = filter_cols[1].selectbox("Element", [ANY_ELEMENT, *elements_available])
+item_search = filter_cols[2].text_input("Item search", placeholder="e.g. wheat")
+
+candidates = standardized_variables
+if filter_domain != ANY_DOMAIN:
+    candidates = [v for v in candidates if v[0] == filter_domain]
+if filter_element != ANY_ELEMENT:
+    candidates = [v for v in candidates if element_lookup.get(v) == filter_element]
+if item_search.strip():
+    needle = item_search.strip().lower()
+    candidates = [v for v in candidates if needle in str(item_lookup.get(v, "")).lower()]
+
+if not candidates:
+    st.warning("No variables match these filters. Widen the domain/element/item search above.")
+    st.stop()
 
 target = st.selectbox(
     "Target variable",
-    options=standardized_variables,
-    format_func=lambda v: wide.labels.get(v, str(v)),
+    options=candidates,
+    format_func=lambda v: labels_lookup.get(v, str(v)),
 )
 
 if target is not None:
@@ -158,7 +239,7 @@ if target is not None:
     ranked = one_vs_all_ranked(
         standardized,
         standardized_variables,
-        wide.labels,
+        labels_lookup,
         target_index,
         min_overlap=int(min_overlap),
     )
@@ -167,7 +248,6 @@ if target is not None:
     # the live one-vs-all ranking, since this page computes it directly
     # rather than reading pre-built top-K rows from the store (which
     # `faostat-corr correlate --mechanical` already handles at build time).
-    relationship_lookup = _relationship_lookup(DOMAIN, exclude_aggregates, min_variable_coverage)
     ranked["relationship"] = [
         classify_pair(target, v, relationship_lookup) for v in ranked["variable_id"]
     ]
@@ -175,13 +255,15 @@ if target is not None:
         ranked = ranked[ranked["relationship"] == "none"].reset_index(drop=True)
 
     st.subheader(
-        f"Correlates of: {wide.labels.get(target, str(target))} "
+        f"Correlates of: {labels_lookup.get(target, str(target))} "
         f"({transform} / {method})"
     )
-    st.dataframe(
+    event = st.dataframe(
         ranked[["label", "r", "n", "relationship"]],
         width="stretch",
         hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
     )
     st.caption(
         "New to these numbers? See \"Understanding the correlations\" in the README "
@@ -194,9 +276,10 @@ if target is not None:
     # from the correlation store), so the whole page's active settings are
     # what make an exported copy reproducible later.
     export_df = ranked[["label", "r", "n", "relationship"]].copy()
-    export_df["target"] = wide.labels.get(target, str(target))
+    export_df["target"] = labels_lookup.get(target, str(target))
     export_df["transform"] = transform
     export_df["method"] = method
+    export_df["winsorize"] = winsorize
     export_df["exclude_aggregates"] = exclude_aggregates
     export_df["min_variable_coverage"] = min_variable_coverage
     csv_col, xlsx_col = st.columns(2)
@@ -212,3 +295,88 @@ if target is not None:
         file_name=timestamped_filename("correlates_of_one", "xlsx"),
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+    # Detail panel (review item B2): a scatter of the selected correlate,
+    # plus a country-level time-series overlay in raw levels - the two
+    # checks the README's "Reading a coefficient with confidence" section
+    # asks for (the scatter, and whether the relationship holds within
+    # individual countries) that this page previously offered neither of.
+    selected_rows = event.selection.rows if event is not None else []
+    if not selected_rows:
+        st.caption("Select a row above to see a scatter and country time series for that pair.")
+        st.stop()
+
+    candidate = ranked.iloc[selected_rows[0]]["variable_id"]
+    st.subheader(f"{labels_lookup.get(target, str(target))} vs {labels_lookup.get(candidate, str(candidate))}")
+
+    try:
+        values_a, values_b, pair_keys = rebuild_pair_series(
+            target,
+            candidate,
+            exclude_aggregates=exclude_aggregates,
+            transform=transform,
+            method=method,
+            winsorize=winsorize,
+        )
+    except ValueError:
+        st.warning(
+            "One of these variables isn't present in the cache under the active "
+            "settings (e.g. it only appears in aggregate areas, which are "
+            "currently excluded), so it can't be plotted here."
+        )
+        st.stop()
+
+    scatter = scatter_dataframe(values_a, values_b, pair_keys)
+    detail_r, detail_n = recompute_r_n(scatter)
+    st.caption(
+        f"transform = **{transform}**, method = **{method}** - r = {detail_r:.3f}, "
+        f"n = {detail_n:,} on these {len(scatter):,} plotted points."
+    )
+
+    if method == "spearman":
+        # The ranked list's own r ranks each variable's whole column once
+        # (transform.transforms.rank_transform), an approximation for speed
+        # (review item C); re-fetching under method="pearson" skips that
+        # step, giving the raw transformed values exact_spearman then ranks
+        # fresh within just this pair's overlap.
+        raw_a, raw_b, raw_keys = rebuild_pair_series(
+            target, candidate, exclude_aggregates=exclude_aggregates, transform=transform,
+            method="pearson", winsorize=winsorize,
+        )
+        exact_r = exact_spearman(scatter_dataframe(raw_a, raw_b, raw_keys))
+        st.caption(
+            f"Exact Spearman on this pair's own overlap (re-ranked from scratch): "
+            f"r = {exact_r:.3f}, vs the whole-column-ranking approximation above: "
+            f"r = {detail_r:.3f}."
+        )
+
+    st.scatter_chart(scatter, x="x", y="y")
+
+    level_a, level_b, level_keys = rebuild_pair_series(
+        target, candidate, exclude_aggregates=exclude_aggregates, transform="levels",
+        method="pearson", winsorize=0.0,
+    )
+    areas_with_both = sorted(
+        {
+            key[0]
+            for key, a, b in zip(level_keys, level_a, level_b)
+            if not (np.isnan(a) or np.isnan(b))
+        }
+    )
+    if not areas_with_both:
+        st.info("No country has both variables present, so no time series can be shown.")
+    else:
+        area_choice = st.selectbox(
+            "Country (time series in raw levels, each indexed to 100 at its first "
+            "shared year - the two variables are rarely on comparable scales)",
+            areas_with_both,
+        )
+        time_series = indexed_time_series(level_a, level_b, level_keys, area_choice)
+        if time_series.empty:
+            st.info(f"No shared years for {area_choice}.")
+        else:
+            st.line_chart(
+                time_series.set_index("year")[["a_index", "b_index"]].rename(
+                    columns={"a_index": "target", "b_index": "predictor"}
+                )
+            )
