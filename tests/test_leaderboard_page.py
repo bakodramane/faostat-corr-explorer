@@ -11,8 +11,6 @@ AppTest = streamlit_testing.AppTest
 
 import faostat_corr.app.export as export_module  # noqa: E402
 import faostat_corr.storage.correlation_store as correlation_store_module  # noqa: E402
-from faostat_corr.app.plotting import recompute_r_n, scatter_dataframe  # noqa: E402
-from faostat_corr.app.rebuild import rebuild_transformed_matrix  # noqa: E402
 from faostat_corr.storage.cache import save_area_registry, save_raw  # noqa: E402
 from faostat_corr.storage.correlation_store import write_topk_block  # noqa: E402
 from faostat_corr.storage.registry import build_area_registry  # noqa: E402

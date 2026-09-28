@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "faostat-corr-explorer"
-version = "0.5.1"
+version = "0.6.0"
 description = "Cross-domain correlation explorer for FAOSTAT data."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -21,7 +21,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+docs = ["python-docx>=1.1", "python-pptx>=1.0", "playwright>=1.45"]
 
 [project.scripts]
 faostat-corr = "faostat_corr.cli:main"
@@ -31,3 +32,19 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+# Matches this codebase's existing practice (a handful of long docstring
+# lines run well past 100 chars) rather than imposing a stricter width that
+# would flag prose no one intends to rewrap - a conservative CI gate is
+# meant to catch real mistakes (unused imports, unsorted imports, genuine
+# style errors), not force a reformat of the whole codebase.
+line-length = 120
+
+[tool.ruff.lint]
+# E (pycodestyle errors), F (pyflakes - unused imports/names, undefined
+# names), I (isort - import sorting/grouping) - a conservative set that
+# catches real mistakes without imposing a broader style (e.g. no D
+# docstring rules, since this codebase's docstring density and phrasing are
+# deliberate house style, not something a linter should reshape).
+select = ["E", "F", "I"]

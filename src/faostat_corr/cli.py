@@ -350,7 +350,8 @@ def export_store(out: str, config_hash: str | None = None) -> None:
     from R with the `arrow` package."""
     conn = open_store()
     count = export_store_to_parquet(conn, Path(out), config_hash=config_hash)
-    logger.info("Wrote %d correlation row(s) to %s%s", count, out, f" (config_hash={config_hash})" if config_hash else "")
+    suffix = f" (config_hash={config_hash})" if config_hash else ""
+    logger.info("Wrote %d correlation row(s) to %s%s", count, out, suffix)
 
 
 def main(argv: list[str] | None = None) -> None:

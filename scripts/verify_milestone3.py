@@ -4,7 +4,7 @@ Milestone 3 verification script for faostat-corr-explorer.
 Run from the repository root with the virtual environment active, after
 `data/raw/QCL.parquet` already exists (see verify_milestone2.py):
 
-    python verify_milestone3.py
+    python scripts/verify_milestone3.py
 
 Assumes the QCL raw cache and area registry are already built (Milestone 2).
 This script runs `faostat-corr correlate` against the local cache only - no
@@ -19,9 +19,8 @@ from pathlib import Path
 
 import duckdb
 import numpy as np
-import pandas as pd
 
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parent.parent  # scripts/ -> repo root
 DATA_DIR = REPO_ROOT / "data"
 STORE_PATH = DATA_DIR / "correlations.duckdb"
 

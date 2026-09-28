@@ -2,7 +2,7 @@
 
 A locally run tool that measures how strongly FAOSTAT variables move together, within a single domain and across domains, and presents the results so that a user can find, for any variable, the others most closely related to it. It is built to help FAO staff and analysts identify predictive variables for imputation and modelling, and to explore the structure of the FAOSTAT database.
 
-Version 0.5.1. See [`CHANGELOG.md`](CHANGELOG.md) for what changed since 0.1.0. No coefficients change for an existing build in 0.3.0 through 0.5.1 — an existing store keeps working as-is; 0.2.0 did change coefficients, and a store built before it still needs rebuilding (`faostat-corr correlate --force`) to pick that up.
+Version 0.6.0. See [`CHANGELOG.md`](CHANGELOG.md) for what changed since 0.1.0. No coefficients change for an existing build in 0.3.0 through 0.6.0 — an existing store keeps working as-is; 0.2.0 did change coefficients, and a store built before it still needs rebuilding (`faostat-corr correlate --force`) to pick that up.
 
 See [`docs/architecture.md`](docs/architecture.md) for the full design and [`docs/build-prompt.md`](docs/build-prompt.md) for the milestone plan.
 
@@ -185,9 +185,16 @@ faostat-corr-explorer/
 ├── .env.example
 ├── .gitignore
 ├── pyproject.toml
+├── .github/workflows/
+│   └── tests.yml    # CI: ruff + pytest on Ubuntu/Windows, Python 3.11/3.12
 ├── docs/
 │   ├── architecture.md
-│   └── build-prompt.md
+│   ├── build-prompt.md
+│   ├── r_example.R
+│   ├── figures/     # screenshots and chart images for the user guide/deck
+│   ├── tools/        # scripts that generate the user guide and presentation
+│   ├── FAOSTAT_Correlation_Explorer_User_Guide.docx
+│   └── FAOSTAT_Correlation_Explorer_Presentation.pptx
 ├── src/faostat_corr/
 │   ├── access/      # auth, catalogue, item-chunked and bulk fetch
 │   ├── storage/     # cache, registry, DuckDB correlation store
@@ -201,8 +208,9 @@ faostat-corr-explorer/
 │   │       └── 2_Heatmap.py
 │   └── cli.py       # build, correlate, refresh
 ├── tests/
-├── data/            # local cache (gitignored)
-└── verify_all.py    # end-to-end verification
+├── scripts/         # verify_all.py and per-milestone verification scripts,
+│                    # make_demo_data.py (synthetic cache for docs/figures)
+└── data/            # local cache (gitignored)
 ```
 
 ## Data access and resilience
@@ -217,6 +225,54 @@ FAOSTAT data is provided under FAO's statistical database Terms of Use, which go
 - A first full QCL build fetches several million rows and takes several minutes; subsequent runs use the cache.
 - On Windows, prefer `.venv\Scripts\<tool>.exe` over the bare command for every project tool, which removes an entire class of "not recognised" errors when more than one Python is installed.
 
+### Running a shared team instance
+
+For a team sharing one cache and dashboard rather than each running their own, three pieces run on a server or a shared machine: an initial build, a scheduled refresh/correlate, and the dashboard itself.
+
+**1. Build the cache once, without credentials.** `--source bulk` reads FAOSTAT's public bulk downloads directly and needs no Developer Portal account, which is the simplest way to seed a shared instance:
+
+```powershell
+.venv\Scripts\python.exe -m faostat_corr.cli build --domain QCL --source bulk
+.venv\Scripts\python.exe -m faostat_corr.cli correlate --domain QCL
+```
+
+Add every domain the team needs (repeat `--domain`), and repeat `correlate` for each configuration (transform, scope) the team wants pre-built and instantly available from the store.
+
+**2. Schedule `refresh` and `correlate` after FAOSTAT releases.** FAOSTAT updates domains on its own release schedule (visible per-domain on the FAOSTAT website), not continuously, so a daily or weekly check is enough. `refresh` only re-pulls a domain whose cache has passed `--max-age-hours`, so scheduling it more often than that is harmless (most runs do nothing); `correlate` runs after it, so a build only rebuilds when the underlying cache actually moved on (`faostat-corr` compares data vintage automatically, per "Configuration" above).
+
+*Windows (Task Scheduler)* — create a Basic Task, trigger daily, action "Start a program":
+
+```
+Program/script:  C:\path\to\faostat-corr-explorer\.venv\Scripts\python.exe
+Arguments:        -m faostat_corr.cli refresh --domain QCL --domain RL
+Start in:         C:\path\to\faostat-corr-explorer
+```
+
+Add a second scheduled task (or chain a `.bat` file) for `correlate`, since Task Scheduler runs one action per task:
+
+```bat
+@echo off
+cd /d C:\path\to\faostat-corr-explorer
+.venv\Scripts\python.exe -m faostat_corr.cli refresh --domain QCL --domain RL
+.venv\Scripts\python.exe -m faostat_corr.cli correlate --domain QCL --domain RL
+```
+
+*macOS/Linux (cron)* — `crontab -e`, once daily at 03:00:
+
+```cron
+0 3 * * * cd /path/to/faostat-corr-explorer && .venv/bin/python -m faostat_corr.cli refresh --domain QCL --domain RL && .venv/bin/python -m faostat_corr.cli correlate --domain QCL --domain RL >> /path/to/faostat-corr-explorer/refresh.log 2>&1
+```
+
+Stop the dashboard, or point the scheduled job at a maintenance window, since the store is single-writer (above) — a `correlate` run overlapping a user's own `correlate` (there isn't normally one, since the dashboard only reads) is not a concern, but overlapping two scheduled runs is; a lock file or a scheduler's own "don't start if still running" option avoids that.
+
+**3. Run Streamlit on an internal host**, bound to the network interface the team can reach rather than localhost only:
+
+```powershell
+.venv\Scripts\streamlit.exe run src\faostat_corr\app\Home.py --server.address 0.0.0.0 --server.port 8501
+```
+
+This exposes the dashboard on the host's network address at the given port (`http://<host>:8501`); restrict access with the host's own firewall or a reverse proxy (nginx, IIS) rather than relying on Streamlit's own authentication, which the app does not implement. The dashboard only reads the DuckDB store and the parquet cache, so restarting it never disturbs an in-progress scheduled build.
+
 ## Development
 
 Run the test suite through the virtual environment:
@@ -225,7 +281,13 @@ Run the test suite through the virtual environment:
 .venv\Scripts\python.exe -m pytest -v
 ```
 
-The project ships a comprehensive automated suite (97 tests at the v0.1.0 hardening commit; 139 at v0.2.0; 182 at v0.3.0; 243 at v0.4.0) plus `verify_all.py` for an end-to-end pass against live data.
+Lint with `ruff` (installed via the `dev` extra: `pip install -e ".[dev]"`), the same check CI runs on every push:
+
+```powershell
+.venv\Scripts\ruff.exe check .
+```
+
+The project ships a comprehensive automated suite (97 tests at the v0.1.0 hardening commit; 139 at v0.2.0; 182 at v0.3.0; 243 at v0.4.0; 287 at v0.5.1) plus `scripts/verify_all.py` for an end-to-end pass against live data, and a GitHub Actions workflow (`.github/workflows/tests.yml`) running the offline suite and lint on Ubuntu and Windows, Python 3.11 and 3.12, on every push.
 
 ## Implementation notes
 

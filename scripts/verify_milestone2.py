@@ -3,7 +3,7 @@ Milestone 2 verification script for faostat-corr-explorer.
 
 Run from the repository root with the virtual environment active:
 
-    python verify_milestone2.py
+    python scripts/verify_milestone2.py
 
 The script runs the automated checks first (unit tests, a full QCL build,
 and direct inspection of the resulting cache files), then prints a manual
@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pandas as pd
 
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parent.parent  # scripts/ -> repo root
 DATA_DIR = REPO_ROOT / "data"
 
 

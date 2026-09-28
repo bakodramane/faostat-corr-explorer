@@ -242,7 +242,10 @@ def write_topk_block(
         return
     relationship = block["relationship"] if "relationship" in block.columns else "none"
     area_scope = ",".join(sorted(area_codes)) if area_codes else None
-    to_write = pd.DataFrame(
+    # `to_write` is read by name below via DuckDB's local-variable replacement
+    # scan ("FROM to_write"), not by any reference in this Python scope - a
+    # linter that doesn't know that convention flags it as unused.
+    to_write = pd.DataFrame(  # noqa: F841
         {
             "var_a": [_variable_str(v) for v in block["var_a"]],
             "var_b": [_variable_str(v) for v in block["var_b"]],

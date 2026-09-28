@@ -665,8 +665,15 @@ if target is not None:
         "n_areas / n_years": "Distinct countries/years in that overlap - a more conservative signal than n alone.",
         "year_min / year_max": "Earliest/latest year in the overlap.",
         "ci_lower / ci_upper": "95% CI for r (Fisher z-transform, n_eff=n_areas); blank where n_areas<=3.",
-        "bh_significant": "Benjamini-Hochberg flag at 5% FDR across this list - a screening aid, not a confirmatory result.",
-        "official_share": "Share of the raw-level overlap flagged 'official' on both sides - low alongside a high r means the correlation may partly restate an FAO estimation rule; see the flag_filter sidebar setting.",
+        "bh_significant": (
+            "Benjamini-Hochberg flag at 5% FDR across this list - a screening aid, "
+            "not a confirmatory result."
+        ),
+        "official_share": (
+            "Share of the raw-level overlap flagged 'official' on both sides - low "
+            "alongside a high r means the correlation may partly restate an FAO "
+            "estimation rule; see the flag_filter sidebar setting."
+        ),
         "target_missing_n": "Eligible cells (this target's own countries/years) where the target is missing.",
         "gap_fill_n / gap_fill_share": "Of those, how many/what share this candidate is present for.",
         "gap_fill_recent_share": "The same share over the cache's most recent 5 years.",

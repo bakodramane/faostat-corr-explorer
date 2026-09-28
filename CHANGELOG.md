@@ -2,6 +2,24 @@
 
 All notable changes to this project are recorded here. Versions follow [Semantic Versioning](https://semver.org/); dates are in UTC.
 
+## 0.6.0 - Engineering
+
+No functional changes to the application in this release - CI, repository tidy-up, and operational documentation only. Every existing store, cache, and test keeps working exactly as before.
+
+### Added
+
+- **Continuous integration.** `.github/workflows/tests.yml` runs `ruff check .` and `pytest -q` on every push and pull request, across Ubuntu and Windows and Python 3.11/3.12 (8 jobs). `ruff` added to the `dev` extra with a conservative configuration (`select = ["E", "F", "I"]`, `line-length = 120` - matching this codebase's existing practice rather than imposing a stricter width).
+- **Operational documentation.** A new README section, "Running a shared team instance": building the cache once with `--source bulk` (no credentials needed), scheduling `refresh`/`correlate` after FAOSTAT releases (Windows Task Scheduler and cron examples), and running Streamlit bound to an internal host address.
+- `docs`-extra dependencies (`python-docx`, `python-pptx`, `playwright`) for the Phase 5 documentation-generation scripts under `docs/tools/`.
+
+### Changed
+
+- **Repository tidy-up.** `verify_all.py` and `verify_milestone{2,3,4,5}.py` moved to `scripts/` (each script's own `REPO_ROOT` resolution updated to still find the repository root, `data/`, and `src/` correctly from its new location - verified by re-running `scripts/verify_milestone2.py`). `diagnose_qcl_fetch.py`, `diagnose_qcl_fetch_2.py`, and `diagnose_qcl_fetch_3.py` deleted: one-off diagnostics for a full-domain-fetch 500 error, now understood and fixed (the item-chunked fetch strategy in `access/fetcher.py`) - the bug they were written to isolate no longer exists. `scratch.py` deleted: an ad hoc credentials smoke test, superseded by `cli.py build`'s own error handling and logging.
+
+### Fixed
+
+Running `ruff check .` for the first time surfaced a handful of pre-existing issues, all fixed: unsorted import blocks and unused imports in the `scripts/` live-check scripts and in `tests/test_leaderboard_page.py`, two docstring/log-message lines over the configured 120-character limit reformatted to wrap, and one false positive (`storage/correlation_store.write_topk_block`'s `to_write` DataFrame, read by DuckDB's local-variable replacement scan rather than by any reference ruff can see) suppressed with a `# noqa: F841` and an explanatory comment rather than removed, since removing it would break the query it feeds.
+
 ## 0.5.1 - Area-group scoping
 
 No coefficients change for an *existing* build in this release - area-group scoping is a new way to *produce* an `area_codes` list, which every pipeline already accepted from a plain custom-list CSV; a build that never used it is unaffected.
