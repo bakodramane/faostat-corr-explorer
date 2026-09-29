@@ -4,7 +4,7 @@ Milestone 4 verification script for faostat-corr-explorer.
 Run from the repository root with the virtual environment active and real
 FAOSTAT credentials configured in .env:
 
-    python verify_milestone4.py
+    python scripts/verify_milestone4.py
 
 Runs the unit tests, then three live checks against the real FAOSTAT
 services (item enumeration and the bulk download both go over the network;
@@ -24,7 +24,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parent.parent  # scripts/ -> repo root
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 
@@ -43,9 +43,9 @@ run("Unit tests (expect 51 passed)", [sys.executable, "-m", "pytest", "-v"])
 
 # 2. Live transient-failure simulation -> bulk fallback, for a small domain.
 print("\n=== Live check: transient failures trigger bulk fallback for RFN ===")
+import faostat  # noqa: E402
 import requests  # noqa: E402
 
-import faostat  # noqa: E402
 from faostat_corr.access.auth import AuthManager  # noqa: E402
 from faostat_corr.access.fetcher import RAW_COLUMNS, fetch_domain  # noqa: E402
 
@@ -99,8 +99,8 @@ print("\n=== Live check: incremental refresh skip/rebuild ===")
 import json  # noqa: E402
 from datetime import datetime, timedelta, timezone  # noqa: E402
 
-from faostat_corr.storage.cache import MANIFEST_PATH, read_manifest  # noqa: E402
 from faostat_corr.cli import refresh  # noqa: E402
+from faostat_corr.storage.cache import MANIFEST_PATH, read_manifest  # noqa: E402
 
 manifest = read_manifest()
 if "RFN" not in manifest:

@@ -5,7 +5,13 @@ import re
 
 import pandas as pd
 
-from faostat_corr.app.export import timestamped_filename, to_csv_bytes, to_excel_bytes
+from faostat_corr.app.export import (
+    build_about_sheet,
+    package_version,
+    timestamped_filename,
+    to_csv_bytes,
+    to_excel_bytes,
+)
 
 
 def _sample_df() -> pd.DataFrame:
@@ -55,3 +61,52 @@ def test_to_excel_bytes_round_trips_and_keeps_provenance_columns():
     assert round_tripped.iloc[0]["n"] == 120
     assert round_tripped.iloc[0]["method"] == "pearson"
     assert round_tripped.iloc[0]["min_variable_coverage"] == 0.0
+
+
+# --- About sheet (review item B6) -------------------------------------------
+
+
+def test_package_version_returns_a_nonempty_string():
+    # Installed in this session's editable checkout, so a real version
+    # string is expected, not the "unknown" PackageNotFoundError fallback -
+    # both are exercised: this test pins the happy path, and the fallback
+    # is simple enough (a bare except returning a constant) not to need its
+    # own PackageNotFoundError-injecting test.
+    assert isinstance(package_version(), str)
+    assert package_version() != ""
+
+
+def test_build_about_sheet_lists_config_and_column_notes_in_order():
+    config = {"transform": "logdiff", "method": "pearson", "domains": ["QCL", "RL"]}
+    column_notes = {"r": "Pearson or Spearman coefficient.", "n": "Shared observations."}
+
+    about = build_about_sheet(config, column_notes)
+
+    assert list(about.columns) == ["Field", "Value"]
+    fields = list(about["Field"])
+    assert fields.index("transform") < fields.index("method") < fields.index("domains")
+    assert fields.index("method") < fields.index("Column") < fields.index("r") < fields.index("n")
+    # A list value (domains in scope) is joined into one readable string.
+    domains_row = about[about["Field"] == "domains"].iloc[0]
+    assert domains_row["Value"] == "QCL, RL"
+
+
+def test_to_excel_bytes_with_about_writes_two_named_sheets():
+    df = _sample_df()
+    about = build_about_sheet({"transform": "logdiff"}, {"r": "the coefficient"})
+
+    xlsx_bytes = to_excel_bytes(df, about=about)
+
+    sheets = pd.read_excel(io.BytesIO(xlsx_bytes), engine="openpyxl", sheet_name=None)
+    assert set(sheets.keys()) == {"Data", "About"}
+    assert list(sheets["Data"].columns) == list(df.columns)
+    assert "transform" in list(sheets["About"]["Field"])
+
+
+def test_to_excel_bytes_without_about_keeps_single_sheet_behaviour():
+    df = _sample_df()
+
+    xlsx_bytes = to_excel_bytes(df)
+
+    sheets = pd.read_excel(io.BytesIO(xlsx_bytes), engine="openpyxl", sheet_name=None)
+    assert len(sheets) == 1

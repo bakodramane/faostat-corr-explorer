@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from faostat_corr.app.plotting import recompute_r_n, scatter_dataframe
 from faostat_corr.app.rebuild import (
     rebuild_pair_series,
+    rebuild_standardized_matrix,
     rebuild_transformed_matrix,
 )
 from faostat_corr.engine.topk import build_topk_blocks
@@ -15,6 +17,7 @@ from faostat_corr.storage.cache import save_area_registry, save_raw
 from faostat_corr.storage.correlation_store import open_store, write_topk_block
 from faostat_corr.storage.registry import build_area_registry
 from faostat_corr.transform.filters import filter_by_variable_coverage
+from faostat_corr.transform.flags import FLAG_FILTERS
 from faostat_corr.transform.standardize import standardize_columns
 from faostat_corr.transform.transforms import TRANSFORMS, apply_transform
 from faostat_corr.transform.wide import build_wide_matrix
@@ -190,6 +193,170 @@ def test_rebuild_transformed_matrix_applies_min_variable_coverage(monkeypatch, t
     assert thin_variable not in variables_filtered
 
 
+def test_rebuild_standardized_matrix_matches_transform_then_standardize_separately(
+    monkeypatch, tmp_path
+):
+    """review item B2: rebuild_standardized_matrix exists purely to bundle
+    rebuild_transformed_matrix + standardize_columns behind one cache
+    boundary for the explorer - this pins down that bundling doesn't change
+    the result versus calling the two steps separately."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _synthetic_qcl_raw()
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    transformed, transformed_variables, transformed_keys = rebuild_transformed_matrix(
+        ["QCL"],
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="logdiff",
+        method="pearson",
+        winsorize=0.01,
+    )
+    expected_standardized, expected_variables = standardize_columns(
+        transformed, transformed_variables
+    )
+
+    standardized, variables, keys = rebuild_standardized_matrix(
+        ["QCL"],
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="logdiff",
+        method="pearson",
+        winsorize=0.01,
+    )
+
+    assert variables == expected_variables
+    assert keys == transformed_keys
+    np.testing.assert_allclose(standardized, expected_standardized, equal_nan=True)
+
+
+# --- Year and area-code scoping (review item B4) ---------------------------
+
+
+def test_rebuild_transformed_matrix_applies_year_range(monkeypatch, tmp_path):
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _synthetic_qcl_raw()  # years 2010-2015
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    _, _, keys = rebuild_transformed_matrix(
+        ["QCL"],
+        exclude_aggregates=False,
+        min_variable_coverage=0.0,
+        transform="levels",
+        method="pearson",
+        year_from=2012,
+        year_to=2013,
+    )
+
+    years_in_scope = {year for _, year in keys}
+    assert years_in_scope == {2012, 2013}
+
+
+def test_rebuild_transformed_matrix_applies_area_codes(monkeypatch, tmp_path):
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _synthetic_qcl_raw()  # areas "2" (Afghanistan), "3" (Albania), "9999" (World)
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    _, _, keys = rebuild_transformed_matrix(
+        ["QCL"],
+        exclude_aggregates=False,
+        min_variable_coverage=0.0,
+        transform="levels",
+        method="pearson",
+        area_codes=["2"],
+    )
+
+    areas_in_scope = {area for area, _ in keys}
+    assert areas_in_scope == {"2"}
+
+
+def test_rebuild_transformed_matrix_year_and_area_scope_are_a_noop_when_unset(
+    monkeypatch, tmp_path
+):
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _synthetic_qcl_raw()
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    scoped_args = dict(
+        exclude_aggregates=False, min_variable_coverage=0.0, transform="levels", method="pearson"
+    )
+    unscoped = rebuild_transformed_matrix(["QCL"], **scoped_args)
+    explicitly_unscoped = rebuild_transformed_matrix(
+        ["QCL"], **scoped_args, year_from=None, year_to=None, area_codes=None
+    )
+
+    assert unscoped[1] == explicitly_unscoped[1]
+    assert unscoped[2] == explicitly_unscoped[2]
+    np.testing.assert_array_equal(unscoped[0], explicitly_unscoped[0])
+
+
+def test_pair_series_matches_full_matrix_path_under_year_and_area_scope(monkeypatch, tmp_path):
+    """The scope must be reapplied by rebuild_pair_series, not skipped like
+    min_variable_coverage is - unlike coverage, a scope changes which cells
+    a surviving variable's own series carries."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _nonadditive_wheat_raw(extra_rows=_maize_rows_at_unshared_area())
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    full_r, full_n = _full_path_pair_rn(
+        WHEAT_PRODUCTION,
+        WHEAT_AREA_HARVESTED,
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="growth",
+        method="pearson",
+    )
+    # _full_path_pair_rn doesn't thread year_from/area_codes through, so
+    # apply the same scope directly here to compare a genuinely narrowed
+    # full-matrix path against the two-variable path.
+    scoped_transformed, scoped_variables, scoped_keys = rebuild_transformed_matrix(
+        ["QCL"],
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="growth",
+        method="pearson",
+        year_from=2003,
+        area_codes=["2", "3"],
+    )
+    scatter = scatter_dataframe(
+        scoped_transformed[:, scoped_variables.index(WHEAT_PRODUCTION)],
+        scoped_transformed[:, scoped_variables.index(WHEAT_AREA_HARVESTED)],
+        scoped_keys,
+    )
+    scoped_full_r, scoped_full_n = recompute_r_n(scatter)
+
+    pair_r, pair_n = _pair_path_rn(
+        WHEAT_PRODUCTION,
+        WHEAT_AREA_HARVESTED,
+        exclude_aggregates=True,
+        transform="growth",
+        method="pearson",
+    )
+    values_a, values_b, keys = rebuild_pair_series(
+        WHEAT_PRODUCTION,
+        WHEAT_AREA_HARVESTED,
+        exclude_aggregates=True,
+        transform="growth",
+        method="pearson",
+        year_from=2003,
+        area_codes=["2", "3"],
+    )
+    scoped_pair_scatter = scatter_dataframe(values_a, values_b, keys)
+    scoped_pair_r, scoped_pair_n = recompute_r_n(scoped_pair_scatter)
+
+    # Sanity: the scope must have actually narrowed something versus the
+    # unscoped pair path, or this test would pass vacuously.
+    assert scoped_pair_n < pair_n
+    assert scoped_pair_n == scoped_full_n
+    assert scoped_pair_r == pytest.approx(scoped_full_r, abs=1e-5)
+    assert full_n != scoped_full_n  # full_r/full_n unused otherwise; documents the contrast
+
+
 # --- Two-variable rebuild path (hardening pass) ---------------------------
 #
 # rebuild_pair_series rebuilds only the two selected variables' columns, to
@@ -250,7 +417,15 @@ def _nonadditive_wheat_raw(extra_rows: list | None = None) -> pd.DataFrame:
 
 
 def _full_path_pair_rn(
-    variable_a, variable_b, *, exclude_aggregates, min_variable_coverage, transform, method
+    variable_a,
+    variable_b,
+    *,
+    exclude_aggregates,
+    min_variable_coverage,
+    transform,
+    method,
+    winsorize=0.0,
+    flag_filter="all",
 ):
     transformed, variables, keys = rebuild_transformed_matrix(
         [variable_a[0]],
@@ -258,6 +433,8 @@ def _full_path_pair_rn(
         min_variable_coverage=min_variable_coverage,
         transform=transform,
         method=method,
+        winsorize=winsorize,
+        flag_filter=flag_filter,
     )
     scatter = scatter_dataframe(
         transformed[:, variables.index(variable_a)],
@@ -267,13 +444,17 @@ def _full_path_pair_rn(
     return recompute_r_n(scatter)
 
 
-def _pair_path_rn(variable_a, variable_b, *, exclude_aggregates, transform, method):
+def _pair_path_rn(
+    variable_a, variable_b, *, exclude_aggregates, transform, method, winsorize=0.0, flag_filter="all"
+):
     values_a, values_b, keys = rebuild_pair_series(
         variable_a,
         variable_b,
         exclude_aggregates=exclude_aggregates,
         transform=transform,
         method=method,
+        winsorize=winsorize,
+        flag_filter=flag_filter,
     )
     scatter = scatter_dataframe(values_a, values_b, keys)
     return recompute_r_n(scatter)
@@ -314,6 +495,40 @@ def test_pair_series_matches_full_matrix_path(
     assert pair_r == pytest.approx(full_r, abs=1e-5)
 
 
+def test_pair_series_matches_full_matrix_path_with_logdiff_and_winsorize(monkeypatch, tmp_path):
+    """Review item A2's two additions (the logdiff transform and
+    winsorisation) both flow through the same per-variable pipeline as every
+    other transform, so this pins them down together in the one combination
+    the Leaderboard scatter would actually reproduce from a stored row."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _nonadditive_wheat_raw(extra_rows=_maize_rows_at_unshared_area())
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    full_r, full_n = _full_path_pair_rn(
+        WHEAT_PRODUCTION,
+        WHEAT_AREA_HARVESTED,
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="logdiff",
+        method="pearson",
+        winsorize=0.01,
+    )
+    pair_r, pair_n = _pair_path_rn(
+        WHEAT_PRODUCTION,
+        WHEAT_AREA_HARVESTED,
+        exclude_aggregates=True,
+        transform="logdiff",
+        method="pearson",
+        winsorize=0.01,
+    )
+
+    assert pair_n == full_n
+    assert pair_n > 0
+    assert not math.isnan(full_r)
+    assert pair_r == pytest.approx(full_r, abs=1e-5)
+
+
 def test_pair_series_ignores_min_variable_coverage_that_full_path_applies(
     monkeypatch, tmp_path
 ):
@@ -347,3 +562,83 @@ def test_pair_series_ignores_min_variable_coverage_that_full_path_applies(
     assert pair_n == full_n
     assert not math.isnan(full_r)
     assert pair_r == pytest.approx(full_r, abs=1e-5)
+
+
+# --- Observation flag scoping (review item A1) ------------------------------
+
+
+def _wheat_raw_with_flags(estimated_years: set[int]) -> pd.DataFrame:
+    """The same non-additive wheat/maize fixture as above, with a Flag
+    column: "E" (estimated) for the given years, "A" (official) elsewhere -
+    genuinely different support under exclude_estimated/official_only, not
+    just a cosmetic column, so the provenance comparison below is
+    discriminating rather than vacuous."""
+    raw = _nonadditive_wheat_raw(extra_rows=_maize_rows_at_unshared_area())
+    raw["Flag"] = raw["Year"].apply(lambda year: "E" if year in estimated_years else "A")
+    return raw
+
+
+@pytest.mark.parametrize("flag_filter", FLAG_FILTERS)
+def test_pair_series_matches_full_matrix_path_under_each_flag_filter(
+    monkeypatch, tmp_path, flag_filter
+):
+    """The two-variable rebuild path must reproduce the full-matrix path
+    under every flag_filter setting (review item A1), the same guarantee
+    test_pair_series_matches_full_matrix_path already pins down for
+    transform/exclude_aggregates."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _wheat_raw_with_flags(estimated_years={2004, 2005})
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    full_r, full_n = _full_path_pair_rn(
+        WHEAT_PRODUCTION,
+        WHEAT_AREA_HARVESTED,
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="growth",
+        method="pearson",
+        flag_filter=flag_filter,
+    )
+    pair_r, pair_n = _pair_path_rn(
+        WHEAT_PRODUCTION,
+        WHEAT_AREA_HARVESTED,
+        exclude_aggregates=True,
+        transform="growth",
+        method="pearson",
+        flag_filter=flag_filter,
+    )
+
+    assert pair_n == full_n
+    assert pair_n > 0
+    assert not math.isnan(full_r)
+    assert pair_r == pytest.approx(full_r, abs=1e-5)
+
+
+def test_flag_filter_genuinely_narrows_the_rebuilt_matrix(monkeypatch, tmp_path):
+    """Sanity check that the fixture above is discriminating: official_only
+    must drop the years flagged "E", not silently no-op."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    raw = _wheat_raw_with_flags(estimated_years={2004, 2005})
+    save_raw("QCL", raw, source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    _, _, all_keys = rebuild_transformed_matrix(
+        ["QCL"],
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="levels",
+        method="pearson",
+        flag_filter="all",
+    )
+    _, _, official_keys = rebuild_transformed_matrix(
+        ["QCL"],
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        transform="levels",
+        method="pearson",
+        flag_filter="official_only",
+    )
+
+    assert {year for _, year in official_keys} == {y for _, y in all_keys if y not in (2004, 2005)}
+    assert len(official_keys) < len(all_keys)

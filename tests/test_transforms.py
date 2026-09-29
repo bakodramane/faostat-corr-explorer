@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from faostat_corr.engine.correlate import masked_pearson
-from faostat_corr.transform.transforms import apply_transform, rank_transform
+from faostat_corr.transform.transforms import (
+    apply_transform,
+    lag_matrix,
+    rank_transform,
+    winsorize_columns,
+)
 
 
 def test_growth_and_diff_handle_a_year_gap():
@@ -65,6 +71,88 @@ def test_within_residuals_sum_to_zero_within_area_and_within_year():
     np.testing.assert_allclose(year_sums, 0.0, atol=1e-3)
 
 
+def test_within_matches_closed_form_on_a_balanced_panel():
+    # On a balanced panel (every area-year cell present) the classical
+    # closed-form x_it - mean_i - mean_t + grand_mean is exact, so the new
+    # alternating-projections implementation must converge to the same
+    # answer here (review item A3) - not just share its zero-sum property,
+    # which a wrong-but-symmetric result could also satisfy.
+    rng = np.random.default_rng(11)
+    areas = ["A", "B", "C", "D"]
+    years = [2000, 2001, 2002, 2003, 2004]
+    observation_keys = [(a, y) for a in areas for y in years]
+    matrix = rng.normal(loc=50.0, scale=10.0, size=(len(observation_keys), 3)).astype(np.float32)
+
+    residual = apply_transform(matrix, observation_keys, "within")
+
+    frame = pd.DataFrame(matrix)
+    area_index = pd.Series([k[0] for k in observation_keys])
+    year_index = pd.Series([k[1] for k in observation_keys])
+    grand_mean = frame.mean()
+    area_mean = frame.groupby(area_index).transform("mean")
+    year_mean = frame.groupby(year_index).transform("mean")
+    closed_form = (frame - area_mean - year_mean + grand_mean).to_numpy(dtype=np.float32)
+
+    np.testing.assert_allclose(residual, closed_form, atol=1e-3)
+
+
+def test_within_is_exact_on_an_unbalanced_panel():
+    # An unbalanced panel: "C" only reports from 2002 onward, and "D" only
+    # ever reports in 2000 - the normal FAOSTAT shape (countries start/stop
+    # reporting at different years), where the one-shot closed form is only
+    # approximate. The alternating-projections residual must be exactly
+    # (to float32 precision) mean-zero within every area AND within every
+    # year at once, which is the defining property of a two-way
+    # within-transformed residual (review item A3).
+    rng = np.random.default_rng(13)
+    observation_keys = (
+        [("A", y) for y in range(2000, 2006)]
+        + [("B", y) for y in range(2000, 2006)]
+        + [("C", y) for y in range(2002, 2006)]
+        + [("D", 2000)]
+    )
+    matrix = rng.normal(loc=100.0, scale=15.0, size=(len(observation_keys), 2)).astype(np.float32)
+
+    residual = apply_transform(matrix, observation_keys, "within")
+
+    frame = pd.DataFrame(
+        {
+            "area": [k[0] for k in observation_keys],
+            "year": [k[1] for k in observation_keys],
+            "r0": residual[:, 0],
+            "r1": residual[:, 1],
+        }
+    )
+    area_means = frame.groupby("area")[["r0", "r1"]].mean().to_numpy()
+    year_means = frame.groupby("year")[["r0", "r1"]].mean().to_numpy()
+
+    np.testing.assert_allclose(area_means, 0.0, atol=1e-3)
+    np.testing.assert_allclose(year_means, 0.0, atol=1e-3)
+
+
+def test_within_log_matches_within_applied_to_log_of_matrix():
+    rng = np.random.default_rng(17)
+    areas = ["A", "B", "C"]
+    years = [2010, 2011, 2012, 2013]
+    observation_keys = [(a, y) for a in areas for y in years]
+    matrix = rng.uniform(low=10.0, high=500.0, size=(len(observation_keys), 2)).astype(np.float32)
+
+    within_log_result = apply_transform(matrix, observation_keys, "within_log")
+    expected = apply_transform(np.log(matrix).astype(np.float32), observation_keys, "within")
+
+    np.testing.assert_allclose(within_log_result, expected, atol=1e-4, equal_nan=True)
+
+
+def test_within_log_maps_nonpositive_values_to_nan():
+    observation_keys = [("A", 2000), ("A", 2001), ("B", 2000), ("B", 2001)]
+    matrix = np.array([[1.0], [2.0], [0.0], [-5.0]], dtype=np.float32)
+
+    result = apply_transform(matrix, observation_keys, "within_log")
+
+    assert np.isnan(result[2, 0])
+    assert np.isnan(result[3, 0])
+
+
 def test_within_preserves_nan_where_original_value_missing():
     observation_keys = [("A", 2000), ("A", 2001), ("B", 2000), ("B", 2001)]
     matrix = np.array([[1.0], [np.nan], [3.0], [4.0]], dtype=np.float32)
@@ -105,3 +193,132 @@ def test_levels_transform_is_a_passthrough():
     result = apply_transform(matrix, observation_keys, "levels")
 
     np.testing.assert_array_equal(result, matrix)
+
+
+# --- logdiff (review item A2) ----------------------------------------------
+
+
+def test_logdiff_matches_hand_computation_including_nonpositive_and_gaps():
+    # Row 0: no 2017 -> NaN. Row 1: ln(110/100) growth-equivalent. Row 2: a
+    # genuine calendar gap (2020 absent) -> NaN, not a spurious 2-year jump.
+    # Row 3 ("B"): the *prior* year's value is non-positive -> NaN. Row 4
+    # ("B", 2001): this year's value itself is non-positive -> NaN.
+    observation_keys = [("A", 2018), ("A", 2019), ("A", 2021), ("B", 2000), ("B", 2001)]
+    matrix = np.array([[100.0], [110.0], [200.0], [0.0], [-5.0]], dtype=np.float32)
+
+    result = apply_transform(matrix, observation_keys, "logdiff")
+
+    expected = [np.nan, np.log(110.0) - np.log(100.0), np.nan, np.nan, np.nan]
+    np.testing.assert_allclose(result[:, 0], expected, atol=1e-5, equal_nan=True)
+
+
+def test_logdiff_is_symmetric_unlike_growth_at_a_small_base():
+    # growth blows up asymmetrically at a small prior-year base (100 -> 1000
+    # is +900%, but 1000 -> 100 is only -90%); logdiff treats the same
+    # proportional move symmetrically in both directions.
+    observation_keys = [("A", 2000), ("A", 2001), ("B", 2000), ("B", 2001)]
+    matrix = np.array([[100.0], [1000.0], [1000.0], [100.0]], dtype=np.float32)
+
+    result = apply_transform(matrix, observation_keys, "logdiff")
+
+    assert result[1, 0] == pytest.approx(-result[3, 0], abs=1e-5)
+
+
+# --- winsorize_columns (review item A2) ------------------------------------
+
+
+def test_winsorize_clips_only_tails_and_preserves_nan():
+    matrix = np.array(
+        [[1.0, np.nan], [2.0, 5.0], [3.0, 6.0], [100.0, np.nan], [np.nan, 7.0]],
+        dtype=np.float32,
+    )
+
+    result = winsorize_columns(matrix, limit=0.2)
+
+    # The extreme 100.0 is pulled down to the column's 0.8 quantile; ordinary
+    # interior values (2.0, 3.0) are untouched; NaNs stay NaN.
+    assert result[3, 0] < 100.0
+    np.testing.assert_allclose(result[1, 0], 2.0)
+    np.testing.assert_allclose(result[2, 0], 3.0)
+    assert np.isnan(result[0, 1])
+    assert np.isnan(result[3, 1])
+
+
+def test_winsorize_limit_zero_disables_clipping():
+    matrix = np.array([[1.0], [1000.0], [-1000.0]], dtype=np.float32)
+
+    result = winsorize_columns(matrix, limit=0.0)
+
+    np.testing.assert_array_equal(result, matrix)
+
+
+def test_winsorize_rejects_limit_outside_valid_range():
+    matrix = np.array([[1.0], [2.0]], dtype=np.float32)
+    with pytest.raises(ValueError):
+        winsorize_columns(matrix, limit=0.5)
+    with pytest.raises(ValueError):
+        winsorize_columns(matrix, limit=-0.1)
+
+
+def test_winsorize_reduces_outlier_influence_on_pearson_r():
+    # Two otherwise-uncorrelated growth-like columns, plus one shared extreme
+    # outlier cell that alone drags the correlation to near +1. Winsorizing
+    # both columns' tails should pull r back towards the "clean" value.
+    rng = np.random.default_rng(7)
+    n = 200
+    a = rng.normal(size=n).astype(np.float32)
+    b = rng.normal(size=n).astype(np.float32)
+    a[0], b[0] = 5000.0, 5000.0  # one shared extreme cell
+
+    clean_r = np.corrcoef(a[1:], b[1:])[0, 1]
+    raw_r = np.corrcoef(a, b)[0, 1]
+
+    matrix = np.stack([a, b], axis=1)
+    winsorized = winsorize_columns(matrix, limit=0.01)
+    winsorized_r = np.corrcoef(winsorized[:, 0], winsorized[:, 1])[0, 1]
+
+    assert abs(raw_r) > abs(clean_r) + 0.2  # the outlier really does dominate raw r
+    assert abs(winsorized_r - clean_r) < abs(raw_r - clean_r)
+
+
+# --- lag_matrix (review item A7) --------------------------------------------
+
+
+def test_lag_matrix_shifts_each_area_by_the_given_lag():
+    keys = [("A", y) for y in range(2000, 2005)] + [("B", y) for y in range(2000, 2005)]
+    matrix = np.array([[10.0 + i] for i, _ in enumerate(keys)], dtype=np.float32)
+
+    lagged = lag_matrix(matrix, keys, lag=2)
+
+    # Row for ("A", 2004) should hold ("A", 2002)'s original value.
+    row_2004_a = keys.index(("A", 2004))
+    row_2002_a = keys.index(("A", 2002))
+    assert lagged[row_2004_a, 0] == matrix[row_2002_a, 0]
+
+    # Row for ("A", 2001) has no ("A", 1999) to pull from - NaN.
+    row_2001_a = keys.index(("A", 2001))
+    assert np.isnan(lagged[row_2001_a, 0])
+
+
+def test_lag_matrix_zero_is_a_noop_returning_the_same_object():
+    matrix = np.array([[1.0, 2.0]], dtype=np.float32)
+    assert lag_matrix(matrix, [("A", 2000)], lag=0) is matrix
+
+
+def test_lag_matrix_rejects_negative_lag():
+    matrix = np.array([[1.0]], dtype=np.float32)
+    with pytest.raises(ValueError):
+        lag_matrix(matrix, [("A", 2000)], lag=-1)
+
+
+def test_lag_matrix_never_crosses_areas():
+    """A candidate's lagged value must come from *its own* country's prior
+    year, never a different country's row that happens to sit nearby in the
+    observation index."""
+    keys = [("A", 2000), ("A", 2001), ("B", 2000), ("B", 2001)]
+    matrix = np.array([[1.0], [2.0], [100.0], [200.0]], dtype=np.float32)
+
+    lagged = lag_matrix(matrix, keys, lag=1)
+
+    assert lagged[keys.index(("A", 2001)), 0] == 1.0  # from A/2000, not B's 100
+    assert lagged[keys.index(("B", 2001)), 0] == 100.0  # from B/2000, not A's 2

@@ -4,7 +4,7 @@ Milestone 5 verification script for faostat-corr-explorer.
 Run from the repository root with the virtual environment active, after
 `data/raw/QCL.parquet` (Milestone 2's build) already exists:
 
-    .venv\\Scripts\\python.exe verify_milestone5.py
+    .venv\\Scripts\\python.exe scripts\\verify_milestone5.py
 
 This is the final phased-delivery milestone (architecture.md §11 "Polish"):
 the within-domain heatmap, CSV/Excel export, and a config-hash caching audit.
@@ -17,7 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parent.parent  # scripts/ -> repo root
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 
@@ -49,7 +49,6 @@ print(f"\nOK: found cached QCL raw data at {raw_qcl}")
 # capped result never exceeds the configured cap, keeps the best-covered
 # variables, and every rendered cell has a valid r/n.
 print("\n=== Live check: heatmap variable cap + masked_pearson on capped QCL subset ===")
-import numpy as np  # noqa: E402
 
 from faostat_corr.app.plotting import (  # noqa: E402
     DEFAULT_HEATMAP_VARIABLE_CAP,

@@ -26,6 +26,7 @@ RAW_COLUMNS = [
     "Year",
     "Unit",
     "Value",
+    "Flag",
 ]
 
 SOURCES = ("auto", "api", "bulk")
@@ -97,6 +98,7 @@ def fetch_domain(
     """
     if pars:
         df = _fetch_one(auth, domain_code, pars)
+        df = _normalize_flag_column(df, domain_code, source="api")
         _check_no_duplicate_rows(df, domain_code, source="api")
         return df, "api"
 
@@ -105,11 +107,13 @@ def fetch_domain(
 
     if source == "bulk":
         df = _fetch_domain_bulk(domain_code)
+        df = _normalize_flag_column(df, domain_code, source="bulk")
         _check_no_duplicate_rows(df, domain_code, source="bulk")
         return df, "bulk"
 
     if source == "api":
         df = _fetch_domain_by_item(auth, domain_code, transient_failure_threshold=None)
+        df = _normalize_flag_column(df, domain_code, source="api")
         _check_no_duplicate_rows(df, domain_code, source="api")
         return df, "api"
 
@@ -118,6 +122,7 @@ def fetch_domain(
         df = _fetch_domain_by_item(
             auth, domain_code, transient_failure_threshold=transient_failure_threshold
         )
+        df = _normalize_flag_column(df, domain_code, source="api")
         _check_no_duplicate_rows(df, domain_code, source="api")
         return df, "api"
     except TransientFailureThresholdExceeded as exc:
@@ -125,6 +130,7 @@ def fetch_domain(
             "%s Falling back to bulk download for domain %s.", exc, domain_code
         )
         df = _fetch_domain_bulk(domain_code)
+        df = _normalize_flag_column(df, domain_code, source="bulk")
         _check_no_duplicate_rows(df, domain_code, source="bulk")
         return df, "bulk"
 
@@ -141,19 +147,65 @@ def _check_no_duplicate_rows(df: pd.DataFrame, domain_code: str, source: str) ->
 
 
 def _fetch_one(auth: AuthManager, domain_code: str, pars: dict) -> pd.DataFrame:
-    """A single API request for one filter."""
+    """A single API request for one filter.
+
+    `show_flags=True` (review item A1): without it, the `faostat` package's
+    own `get_data`/`get_data_df` never asks the API for the observation flag
+    at all (confirmed by reading the installed package's source -
+    `show_flags` defaults to `False` and gates a `show_flags` query
+    parameter the API request otherwise omits entirely) - the flag was never
+    merely dropped by `RAW_COLUMNS` on this path, it was never fetched. The
+    resulting column's exact label is expected to be "Flag" (matching the
+    bulk path's confirmed CSV header, and every other field label already
+    relied upon to match verbatim between the two paths - Domain Code,
+    Element Code, etc.), but this has not been confirmed against a live API
+    response with `show_flags=True` actually set; `_normalize_flag_column`
+    raises a clear error naming the columns actually present if that
+    assumption turns out wrong, rather than silently mis-tagging every row.
+    """
     df = auth.call(
         faostat.get_data_df,
         domain_code,
         pars=pars,
         strval=True,
         limit=-1,
+        show_flags=True,
     )
     if df.empty:
         raise ValueError(f"No data returned for domain {domain_code!r}.")
 
     df["Value"] = pd.to_numeric(df["Value"], errors="coerce")
     df["Year"] = pd.to_numeric(df["Year"], errors="coerce").astype("Int64")
+    return df
+
+
+def _normalize_flag_column(df: pd.DataFrame, domain_code: str, source: str) -> pd.DataFrame:
+    """Ensure `df` has a "Flag" column, normalised to a plain string with a
+    missing/blank flag (used for official values, and for older data with no
+    flag recorded at all) represented as `""` - never NaN or `None` - so
+    downstream code (`transform.flags.filter_by_flag`) has one representation
+    to check regardless of which fetch path produced the row (review item
+    A1). Raises a clear, actionable error if no "Flag"-like column is present
+    at all, rather than silently proceeding without flag data - see
+    `_fetch_one`'s docstring for why the API path's exact column label isn't
+    fully confirmed."""
+    if "Flag" not in df.columns:
+        candidates = [c for c in df.columns if c.strip().lower() == "flag"]
+        if candidates:
+            df = df.rename(columns={candidates[0]: "Flag"})
+        else:
+            raise ValueError(
+                f"No 'Flag' column found fetching domain {domain_code!r} via {source} "
+                f"(columns present: {list(df.columns)}). Expected the observation flag "
+                "under a column named 'Flag' - if the API or bulk schema has changed, "
+                "update this normalisation rather than silently dropping flag data."
+            )
+    df = df.copy()
+    # astype(object) after the string conversion: pandas 3.0's astype(str)
+    # infers its own StringDtype rather than the plain object dtype every
+    # other string column in this codebase uses (Area Code, Item Code, ...)
+    # - forced back for consistency, not because StringDtype would be wrong.
+    df["Flag"] = df["Flag"].fillna("").astype(str).str.strip().astype(object)
     return df
 
 

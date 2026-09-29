@@ -1,24 +1,75 @@
 from __future__ import annotations
 
+import io
+import re
 from datetime import datetime, timezone
 
+import numpy as np
+import pandas as pd
 import streamlit as st
 
-from faostat_corr.app.export import timestamped_filename, to_csv_bytes, to_excel_bytes
-from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, one_vs_all_ranked
-from faostat_corr.storage.cache import domain_manifest_entry, load_area_registry, load_raw
+from faostat_corr.app.export import (
+    build_about_sheet,
+    package_version,
+    timestamped_filename,
+    to_csv_bytes,
+    to_excel_bytes,
+)
+from faostat_corr.app.plotting import (
+    country_correlation_histogram,
+    exact_spearman,
+    indexed_time_series,
+    recompute_r_n,
+    residual_highlighted_scatter,
+    scatter_dataframe,
+)
+from faostat_corr.app.rebuild import rebuild_pair_series, rebuild_standardized_matrix
+from faostat_corr.engine.backtest import DEFAULT_SEED as BACKTEST_SEED
+from faostat_corr.engine.backtest import HOLDOUT_SCHEMES as BACKTEST_HOLDOUT_SCHEMES
+from faostat_corr.engine.backtest import run_backtest
+from faostat_corr.engine.correlate import (
+    DEFAULT_MIN_OVERLAP,
+    official_share_one_vs_all,
+    one_vs_all_ranked,
+)
+from faostat_corr.engine.country_spread import (
+    MIN_COUNTRY_YEARS,
+    TOP_N_CANDIDATES,
+    country_spread_table,
+    per_country_correlations,
+    summarize_country_spread,
+)
+from faostat_corr.engine.coverage import gap_coverage
+from faostat_corr.engine.relationships import build_relationship_lookup, classify_pair
+from faostat_corr.engine.residuals import compute_residuals
+from faostat_corr.storage.cache import (
+    domain_manifest_entry,
+    list_cached_domains,
+    load_area_registry_multi,
+    load_raw_multi,
+)
+from faostat_corr.storage.registry import build_variable_registry
 from faostat_corr.transform.filters import (
     DEFAULT_MIN_VARIABLE_COVERAGE,
+    area_codes_for_group,
     exclude_aggregate_areas,
+    filter_by_area_codes,
     filter_by_variable_coverage,
+    filter_by_year_range,
+    list_area_groups,
+    read_area_codes_csv,
 )
-from faostat_corr.transform.standardize import standardize_columns
-from faostat_corr.transform.transforms import TRANSFORMS, apply_transform, rank_transform
-from faostat_corr.transform.wide import build_wide_matrix
+from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER, FLAG_FILTERS, filter_by_flag
+from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORMS, lag_matrix
+from faostat_corr.transform.wide import build_official_matrix, build_wide_matrix
 
-DOMAIN = "QCL"
 METHODS = ("pearson", "spearman")
 STALE_WARNING_HOURS = 24.0
+ANY_DOMAIN = "(any)"
+ANY_ELEMENT = "(all elements)"
+# Read once at import time (review item B6): the installed package doesn't
+# change mid-session, so there's no reason to re-read it on every rerun.
+export_package_version = package_version()
 
 st.set_page_config(page_title="FAOSTAT Correlation Explorer", layout="wide")
 st.title("FAOSTAT Correlation Explorer")
@@ -29,26 +80,243 @@ st.caption(
 )
 
 
-@st.cache_data(show_spinner="Loading and filtering cached domain data...")
-def _load_matrix(domain_code: str, exclude_aggregates: bool, min_variable_coverage: float):
-    raw = load_raw(domain_code)
+def _load_raw(
+    domains: list[str],
+    exclude_aggregates: bool,
+    min_variable_coverage: float,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: tuple[str, ...] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
+) -> pd.DataFrame:
+    raw = load_raw_multi(domains)
     if exclude_aggregates:
-        area_registry = load_area_registry(domain_code)
-        raw = exclude_aggregate_areas(raw, area_registry)
-    raw = filter_by_variable_coverage(raw, min_variable_coverage)
-    return build_wide_matrix(raw)
+        raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
+    raw = filter_by_area_codes(raw, area_codes)
+    raw = filter_by_year_range(raw, year_from, year_to)
+    raw = filter_by_flag(raw, flag_filter)
+    return filter_by_variable_coverage(raw, min_variable_coverage)
 
+
+@st.cache_data(show_spinner="Loading the variable registry...")
+def _registry(
+    domains: list[str],
+    exclude_aggregates: bool,
+    min_variable_coverage: float,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: tuple[str, ...] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
+) -> pd.DataFrame:
+    return build_variable_registry(
+        _load_raw(
+            domains,
+            exclude_aggregates,
+            min_variable_coverage,
+            year_from,
+            year_to,
+            area_codes,
+            flag_filter,
+        )
+    )
+
+
+# st.cache_resource (review item B2), not st.cache_data: a multi-domain
+# matrix can reach hundreds of megabytes, and cache_resource returns the
+# same object to every caller rather than cache_data's default deep copy on
+# every cache hit - the whole point of caching this at all is to make
+# switching the target variable fast without re-running load -> filter ->
+# transform -> winsorize -> standardise on every rerun.
+@st.cache_resource(show_spinner="Loading, transforming, and standardising the selected domains...")
+def _standardized_matrix(
+    domains: list[str],
+    exclude_aggregates: bool,
+    min_variable_coverage: float,
+    transform: str,
+    method: str,
+    winsorize: float,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: tuple[str, ...] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
+):
+    return rebuild_standardized_matrix(
+        domains,
+        exclude_aggregates=exclude_aggregates,
+        min_variable_coverage=min_variable_coverage,
+        transform=transform,
+        method=method,
+        winsorize=winsorize,
+        year_from=year_from,
+        year_to=year_to,
+        area_codes=list(area_codes) if area_codes else None,
+        flag_filter=flag_filter,
+    )
+
+
+@st.cache_resource(show_spinner="Loading raw levels for gap-coverage scoring...")
+def _raw_matrix(
+    domains: list[str],
+    exclude_aggregates: bool,
+    min_variable_coverage: float,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: tuple[str, ...] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
+):
+    """The wide matrix in raw levels - no transform, no winsorisation - for
+    gap_coverage (review item B1) and the backtest section (review item
+    B3), which both must measure/predict on a candidate's actual presence
+    or level, not whatever a transform happens to leave non-NaN there.
+    Built from the same filtered raw data _standardized_matrix's pipeline
+    uses (same domains/exclude_aggregates/min_variable_coverage/year and
+    area scope, and now flag_filter), so its variable set is a superset of
+    standardized_variables (standardize_columns can drop columns; nothing
+    upstream of it does) and its observation_keys line up with the rest of
+    the page's.
+
+    Also returns the cell-aligned official-flag indicator
+    (transform.wide.build_official_matrix, review item A1) for
+    official_share_one_vs_all - built alongside the wide matrix, from the
+    same filtered raw DataFrame, rather than as a separate cache entry,
+    since it must share the wide matrix's exact missingness pattern."""
+    filtered = _load_raw(
+        domains,
+        exclude_aggregates,
+        min_variable_coverage,
+        year_from,
+        year_to,
+        area_codes,
+        flag_filter,
+    )
+    wide = build_wide_matrix(filtered)
+    official = build_official_matrix(filtered, wide)
+    return wide, official
+
+
+cached_domains = list_cached_domains()
+if not cached_domains:
+    st.info(
+        "No cached domains found. Run "
+        "`python -m faostat_corr.cli build --domain QCL` first."
+    )
+    st.stop()
+
+st.sidebar.header("Scope")
+default_domains = ["QCL"] if "QCL" in cached_domains else cached_domains[:1]
+domains = st.sidebar.multiselect(
+    "Domains to include (cross-domain scope)", cached_domains, default=default_domains
+)
+if not domains:
+    st.warning("Select at least one domain to explore.")
+    st.stop()
+domains = sorted(domains)
+
+# Year and area scoping (review item B4). Two mutually exclusive ways to
+# scope by area: a custom list of area codes (e.g. exported from
+# elsewhere), or a named region/income group/special group resolved from
+# an uploaded FAOSTAT Country-Group CSV ("Country Group Code", "Country
+# Group", "Country Code" columns - the file FAO publishes region/group
+# membership under; this environment can't fetch it live, so it's supplied
+# by upload rather than bundled or auto-fetched).
+year_scope_cols = st.sidebar.columns(2)
+year_from = year_scope_cols[0].number_input(
+    "Year from", min_value=1900, max_value=2100, value=None, step=1, placeholder="any"
+)
+year_to = year_scope_cols[1].number_input(
+    "Year to", min_value=1900, max_value=2100, value=None, step=1, placeholder="any"
+)
+area_scope_mode = st.sidebar.radio(
+    "Area scope", ("All areas", "Custom area-code list", "Named region/group"), horizontal=True
+)
+area_codes: tuple[str, ...] | None = None
+if area_scope_mode == "Custom area-code list":
+    areas_file = st.sidebar.file_uploader(
+        "Custom area scope (CSV with an Area Code column)",
+        type=["csv"],
+    )
+    if areas_file is not None:
+        try:
+            area_codes = tuple(sorted(read_area_codes_csv(areas_file)))
+        except Exception as exc:  # noqa: BLE001 - any parse failure is the user's file, not a bug
+            st.sidebar.error(f"Couldn't read area codes from that file: {exc}")
+        else:
+            st.sidebar.caption(f"{len(area_codes)} area code(s) loaded from the uploaded file.")
+elif area_scope_mode == "Named region/group":
+    group_file = st.sidebar.file_uploader(
+        "FAOSTAT Country-Group CSV",
+        type=["csv"],
+    )
+    if group_file is not None:
+        # Read the upload's bytes once, then wrap them in a fresh io.BytesIO
+        # per parse call below - an uploaded file's own read cursor doesn't
+        # reset itself, so a second pd.read_csv against the same object
+        # (list_area_groups, then area_codes_for_group) would otherwise hit
+        # EOF and fail.
+        group_bytes = group_file.getvalue()
+        try:
+            groups = list_area_groups(io.BytesIO(group_bytes))
+        except Exception as exc:  # noqa: BLE001 - any parse failure is the user's file, not a bug
+            st.sidebar.error(f"Couldn't read groups from that file: {exc}")
+        else:
+            label_col = "group_name" if "group_name" in groups.columns else "group_code"
+            chosen_group = st.sidebar.selectbox(
+                "Group", groups[label_col], help="From the uploaded Country-Group CSV."
+            )
+            if chosen_group is not None:
+                try:
+                    area_codes = tuple(
+                        sorted(area_codes_for_group(io.BytesIO(group_bytes), chosen_group))
+                    )
+                except Exception as exc:  # noqa: BLE001 - a genuine parse/lookup failure
+                    st.sidebar.error(f"Couldn't resolve group {chosen_group!r}: {exc}")
+                else:
+                    st.sidebar.caption(f"{len(area_codes)} area code(s) in {chosen_group!r}.")
+
+flag_filter = st.sidebar.selectbox(
+    "Observation flag filter",
+    FLAG_FILTERS,
+    index=FLAG_FILTERS.index(DEFAULT_FLAG_FILTER),
+    help="Restrict which cells count towards a correlation, by FAOSTAT's own "
+    "observation flag (review item A1): 'all' (default) keeps every cell; "
+    "'exclude_estimated' drops estimated/forecast/imputed cells; "
+    "'official_only' keeps only official (or unflagged pre-flag-era) cells. "
+    "A correlation partly driven by how FAO estimates one series from "
+    "another looks weaker, or vanishes, once those cells are excluded.",
+)
 
 st.sidebar.header("Configuration")
 transform = st.sidebar.selectbox(
-    "Transform", TRANSFORMS, index=TRANSFORMS.index("growth")
+    "Transform", TRANSFORMS, index=TRANSFORMS.index("logdiff")
 )
 method = st.sidebar.selectbox("Method", METHODS)
+winsorize = st.sidebar.number_input(
+    "Winsorize limit (clip each column's tails before correlating)",
+    min_value=0.0,
+    max_value=0.49,
+    value=DEFAULT_WINSORIZE_LIMIT,
+    step=0.01,
+    format="%.2f",
+    help="0 disables winsorisation. A small positive value (e.g. 0.01) "
+    "bounds how much a single extreme cell - most often produced by "
+    "growth/logdiff at a small prior-year base - can dominate a column's "
+    "variance after standardisation.",
+)
 min_overlap = st.sidebar.number_input(
     "Minimum shared observations (min_overlap)",
     min_value=1,
     value=DEFAULT_MIN_OVERLAP,
     step=1,
+)
+lag = st.sidebar.selectbox(
+    "Candidate lag (years)",
+    [0, 1, 2, 3],
+    help="Correlate the target at year t against each candidate's own "
+    "value at year t - lag (review item A7), for a predictor that might "
+    "lead the target rather than move with it in the same year. Applies "
+    "to the ranked list only - the detail panel below always shows the "
+    "unlagged relationship. Explorer-only: never used for the correlation "
+    "store's own top-K build.",
 )
 min_variable_coverage = st.sidebar.slider(
     "Minimum variable coverage (fill rate)",
@@ -60,36 +328,75 @@ min_variable_coverage = st.sidebar.slider(
 exclude_aggregates = st.sidebar.checkbox(
     "Exclude aggregate areas (regions, income groups, World)", value=True
 )
+hide_mechanical = st.sidebar.checkbox(
+    "Hide pairs related by definition (yield vs its own production/area, "
+    "the same item across domains, a domain derived from another)",
+    value=True,
+)
 
-st.info(f"Active configuration: **transform = {transform}**, **method = {method}**.")
+scope_bits = []
+if year_from is not None or year_to is not None:
+    scope_bits.append(f"years {year_from or 'any'}-{year_to or 'any'}")
+if area_codes:
+    scope_bits.append(f"{len(area_codes)} custom area(s)")
+if flag_filter != DEFAULT_FLAG_FILTER:
+    scope_bits.append(f"flags: {flag_filter}")
+scope_suffix = f", **scope = {', '.join(scope_bits)}**" if scope_bits else ""
+st.info(
+    f"Active configuration: **domains = {', '.join(domains)}**, "
+    f"**transform = {transform}**, **method = {method}**{scope_suffix}."
+)
 
 try:
-    wide = _load_matrix(DOMAIN, exclude_aggregates, min_variable_coverage)
+    standardized, standardized_variables, observation_keys = _standardized_matrix(
+        domains,
+        exclude_aggregates,
+        min_variable_coverage,
+        transform,
+        method,
+        winsorize,
+        year_from,
+        year_to,
+        area_codes,
+        flag_filter,
+    )
+    registry = _registry(
+        domains,
+        exclude_aggregates,
+        min_variable_coverage,
+        year_from,
+        year_to,
+        area_codes,
+        flag_filter,
+    )
 except FileNotFoundError as exc:
     st.error(str(exc))
     st.stop()
 
 st.caption(
-    f"Loaded {len(wide.variables):,} variables over {len(wide.observation_keys):,} "
-    f"(area, year) observations from the {DOMAIN} cache "
-    f"({'aggregates excluded' if exclude_aggregates else 'aggregates included'})."
+    f"Loaded {len(standardized_variables):,} variables over {len(observation_keys):,} "
+    f"(area, year) observations across {len(domains)} domain(s) "
+    f"({'aggregates excluded' if exclude_aggregates else 'aggregates included'}), "
+    f"{standardized.nbytes / 1e6:.1f} MB in memory."
 )
 
 # Offline/staleness visibility (architecture.md §9): a user looking at a
 # cached build - possibly hours or days old, possibly fetched via bulk
 # fallback rather than the API - should be able to see that plainly rather
-# than assume the dashboard reflects a fresh, API-sourced pull.
-manifest_entry = domain_manifest_entry(DOMAIN)
-if manifest_entry is None:
-    st.warning(
-        f"No manifest entry found for {DOMAIN} - freshness unknown "
-        "(the cache may predate incremental-refresh tracking)."
-    )
-else:
+# than assume the dashboard reflects a fresh, API-sourced pull. Shown once
+# per selected domain, since the scope is no longer a single fixed domain.
+for domain in domains:
+    manifest_entry = domain_manifest_entry(domain)
+    if manifest_entry is None:
+        st.warning(
+            f"No manifest entry found for {domain} - freshness unknown "
+            "(the cache may predate incremental-refresh tracking)."
+        )
+        continue
     pulled_at = datetime.fromisoformat(manifest_entry["pulled_at"])
     age_hours = (datetime.now(timezone.utc) - pulled_at).total_seconds() / 3600
     freshness_message = (
-        f"{DOMAIN} cache last refreshed **{pulled_at:%Y-%m-%d %H:%M UTC}** "
+        f"{domain} cache last refreshed **{pulled_at:%Y-%m-%d %H:%M UTC}** "
         f"({age_hours:.1f}h ago) via **{manifest_entry['source']}**, "
         f"{manifest_entry['rows']:,} rows."
     )
@@ -101,52 +408,289 @@ else:
     else:
         st.caption(freshness_message)
 
-transformed = apply_transform(wide.values, wide.observation_keys, transform)
-if method == "spearman":
-    transformed = rank_transform(transformed)
-standardized, standardized_variables = standardize_columns(transformed, wide.variables)
+# Labels carry the domain code (review item B2), e.g. "[QCL] Production -
+# Wheat (t)" - essential once the scope can span more than one domain, where
+# the same element/item label can otherwise appear for several domains at
+# once with nothing to tell them apart.
+labels_lookup = {
+    vid: f"[{domain_code}] {label}"
+    for vid, domain_code, label in zip(
+        registry["variable_id"], registry["domain_code"], registry["label"]
+    )
+}
+element_lookup = dict(zip(registry["variable_id"], registry["element"]))
+item_lookup = dict(zip(registry["variable_id"], registry["item"]))
+relationship_lookup = build_relationship_lookup(registry)
+
+st.subheader("Find a target variable")
+filter_cols = st.columns(3)
+filter_domain = filter_cols[0].selectbox("Domain", [ANY_DOMAIN, *domains])
+elements_available = sorted(
+    {element_lookup.get(v, "") for v in standardized_variables} - {""}
+)
+filter_element = filter_cols[1].selectbox("Element", [ANY_ELEMENT, *elements_available])
+item_search = filter_cols[2].text_input("Item search", placeholder="e.g. wheat")
+
+candidates = standardized_variables
+if filter_domain != ANY_DOMAIN:
+    candidates = [v for v in candidates if v[0] == filter_domain]
+if filter_element != ANY_ELEMENT:
+    candidates = [v for v in candidates if element_lookup.get(v) == filter_element]
+if item_search.strip():
+    needle = item_search.strip().lower()
+    candidates = [v for v in candidates if needle in str(item_lookup.get(v, "")).lower()]
+
+if not candidates:
+    st.warning("No variables match these filters. Widen the domain/element/item search above.")
+    st.stop()
 
 target = st.selectbox(
     "Target variable",
-    options=standardized_variables,
-    format_func=lambda v: wide.labels.get(v, str(v)),
+    options=candidates,
+    format_func=lambda v: labels_lookup.get(v, str(v)),
 )
 
 if target is not None:
     target_index = standardized_variables.index(target)
 
+    # Candidate lag (review item A7): every column shifted by `lag` years,
+    # then the target's own column restored to unlagged - so
+    # one_vs_all_ranked (unmodified) correlates the target at year t
+    # against each *candidate's* value at year t - lag, without touching
+    # the target-vs-target self-comparison it already excludes.
+    if lag:
+        lagged_matrix = lag_matrix(standardized, observation_keys, lag)
+        lagged_matrix[:, target_index] = standardized[:, target_index]
+    else:
+        lagged_matrix = standardized
+
     ranked = one_vs_all_ranked(
-        standardized,
+        lagged_matrix,
         standardized_variables,
-        wide.labels,
+        labels_lookup,
         target_index,
+        observation_keys,
         min_overlap=int(min_overlap),
     )
+    # Whole numbers read better than "2000.0" in both the table and any
+    # exported copy; pandas' nullable Int64 keeps a missing value (a
+    # candidate that shares no year with the target - not possible once it
+    # has passed min_overlap, but kept NaN-safe regardless) as <NA> rather
+    # than forcing the column back to float.
+    ranked["year_min"] = ranked["year_min"].astype("Int64")
+    ranked["year_max"] = ranked["year_max"].astype("Int64")
+
+    # Gap coverage (review item B1): how much of the target's own missing
+    # data each candidate could plausibly fill, computed on raw presence -
+    # not the transformed matrix `ranked` was built from, since an imputer
+    # needs the candidate's actual level (gap_coverage's own docstring).
+    # Joined by variable_id rather than position: standardize_columns can
+    # drop zero-variance columns, so the raw matrix's column order isn't
+    # guaranteed to match standardized_variables'.
+    raw, official = _raw_matrix(
+        domains,
+        exclude_aggregates,
+        min_variable_coverage,
+        year_from,
+        year_to,
+        area_codes,
+        flag_filter,
+    )
+    raw_target_index = raw.variables.index(target)
+    gap_df = gap_coverage(raw.values, raw_target_index, raw.observation_keys)
+    gap_df["variable_id"] = raw.variables
+    ranked = ranked.merge(
+        gap_df[["variable_id", "target_missing_n", "gap_fill_n", "gap_fill_share", "gap_fill_recent_share"]],
+        on="variable_id",
+        how="left",
+    )
+    # official_share (review item A1): the share of each candidate's raw-level
+    # pairwise-complete overlap with the target that is flagged "official" on
+    # both sides - computed on raw levels (like gap_coverage above), since a
+    # Flag describes a single raw observation, not a transformed value; for a
+    # differenced transform (logdiff etc.) this is a proxy for the cells
+    # actually feeding `ranked`'s own r, not an exact match (build_official_matrix's
+    # own docstring). A candidate with a strong r but a low official_share is
+    # the scenario A1 exists to surface - part of that correlation may just
+    # restate an FAO derivation rule, not genuine co-movement; flag_filter in
+    # the sidebar is the direct way to check whether r survives under
+    # official_only.
+    official_share_df = pd.DataFrame(
+        {
+            "variable_id": raw.variables,
+            "official_share": official_share_one_vs_all(
+                raw.values, official, raw_target_index, min_overlap=int(min_overlap)
+            ),
+        }
+    )
+    ranked = ranked.merge(official_share_df, on="variable_id", how="left")
+    # A heuristic ranking aid (review item B1), not a validated score: a
+    # candidate that is both well correlated and well populated where the
+    # target is missing ranks higher than one that is only one or the
+    # other. NaN wherever gap_fill_share itself is (the target has no
+    # eligible missing cells at all - a fully complete series, e.g.).
+    ranked["imputation_score"] = ranked["r"].abs() * ranked["gap_fill_share"]
+
+    # Relationships by definition (review item A4): classified here against
+    # the live one-vs-all ranking, since this page computes it directly
+    # rather than reading pre-built top-K rows from the store (which
+    # `faostat-corr correlate --mechanical` already handles at build time).
+    ranked["relationship"] = [
+        classify_pair(target, v, relationship_lookup) for v in ranked["variable_id"]
+    ]
+    if hide_mechanical:
+        ranked = ranked[ranked["relationship"] == "none"].reset_index(drop=True)
+
+    # Per-country correlation spread (review item A6): only for the top
+    # TOP_N_CANDIDATES candidates currently in view - computing this
+    # per-country breakdown for every candidate would cost far more than
+    # the ranking itself for a screening aid most of them will never be
+    # looked at closely. NaN beyond that (still shown, sortable, just not
+    # computed for the long tail).
+    top_candidates = ranked.head(TOP_N_CANDIDATES)
+    top_candidate_indices = [standardized_variables.index(v) for v in top_candidates["variable_id"]]
+    pooled_r_lookup = dict(zip(top_candidate_indices, top_candidates["r"]))
+    spread_table = country_spread_table(
+        standardized, target_index, top_candidate_indices, observation_keys, pooled_r_lookup,
+    )
+    # dtype=object explicitly: an empty spread_table (e.g. no candidates
+    # cleared min_overlap under the active scope) would otherwise infer
+    # float64 for this column from an empty list, and fail the merge below
+    # against ranked["variable_id"]'s object (tuple) dtype.
+    spread_table["variable_id"] = pd.Series(
+        [standardized_variables[i] for i in spread_table["candidate_index"]], dtype=object
+    )
+    ranked = ranked.merge(
+        spread_table[["variable_id", "median_r", "iqr_r", "same_sign_share", "n_countries"]],
+        on="variable_id",
+        how="left",
+    )
+
+    display_columns = [
+        "label", "r", "n", "n_areas", "n_years", "year_min", "year_max",
+        "ci_lower", "ci_upper", "bh_significant", "official_share",
+        "target_missing_n",
+        "gap_fill_n", "gap_fill_share", "gap_fill_recent_share",
+        "imputation_score", "relationship",
+        "median_r", "iqr_r", "same_sign_share", "n_countries",
+    ]
+
     st.subheader(
-        f"Correlates of: {wide.labels.get(target, str(target))} "
+        f"Correlates of: {labels_lookup.get(target, str(target))} "
         f"({transform} / {method})"
     )
-    st.dataframe(
-        ranked[["label", "r", "n"]],
+    if lag:
+        st.caption(
+            f"Candidate lag = **{lag} year(s)**: each candidate's own value at "
+            f"year t - {lag} is correlated against the target at year t. The "
+            "detail panel below (scatter, backtest, residuals, per-country "
+            "spread) always shows the unlagged relationship."
+        )
+    st.caption(
+        f"Target is missing {int(ranked['target_missing_n'].iloc[0]) if len(ranked) else 0:,} "
+        "eligible cells (countries where it has any data, years from its own first "
+        "reported year to the cache's last year). gap_fill_share/gap_fill_recent_share "
+        "are the share of those a candidate is present for, overall and in the most "
+        "recent 5 years; imputation_score = |r| x gap_fill_share, a heuristic ranking "
+        "aid, not a validated one - see \"Interpreting results\" in the README."
+    )
+    # Not pre-sorted by imputation_score here: st.dataframe already supports
+    # interactive sort by clicking a column header, and the selection below
+    # (ranked.iloc[selected_rows[0]]) indexes into `ranked` in exactly the
+    # order passed to st.dataframe - pre-sorting a *copy* for display would
+    # desynchronise that mapping. Default order stays sorted by |r| (as
+    # one_vs_all_ranked returns it), the same convention the Leaderboard
+    # page already uses.
+    event = st.dataframe(
+        ranked[display_columns],
         width="stretch",
         hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+    )
+    st.caption(
+        "n_areas/n_years are the distinct countries/years behind a pair's overlap - "
+        "a more conservative signal than n alone, since FAOSTAT cells are clustered "
+        "by country. ci_lower/ci_upper (95%, Fisher z-transform, using n_areas) and "
+        "bh_significant (Benjamini-Hochberg at 5% false discovery rate across this "
+        "list) are screening aids across many simultaneous candidates, not "
+        "confirmatory results - both are blank where n_areas is 3 or fewer. Click any "
+        "column header to sort by it."
     )
     st.caption(
         "New to these numbers? See \"Understanding the correlations\" in the README "
         "for how to read a coefficient (transform, n, and the limits of pooled correlation)."
     )
 
-    # Export the ranked list currently in view, self-describing with the
-    # page's active configuration attached to every row - this list has no
-    # stored per-row provenance of its own (it's computed live, not read
-    # from the correlation store), so the whole page's active settings are
-    # what make an exported copy reproducible later.
-    export_df = ranked[["label", "r", "n"]].copy()
-    export_df["target"] = wide.labels.get(target, str(target))
-    export_df["transform"] = transform
-    export_df["method"] = method
-    export_df["exclude_aggregates"] = exclude_aggregates
-    export_df["min_variable_coverage"] = min_variable_coverage
+    # Export the ranked list currently in view, self-describing with codes
+    # (not just display labels), the full active configuration, and
+    # generation provenance attached to every row (review item B6) - this
+    # list has no stored per-row provenance of its own (it's computed live,
+    # not read from the correlation store), so this is what makes an
+    # exported copy reproducible without the app open alongside it.
+    code_columns = ["variable_id", "domain_code", "element_code", "item_code", "element", "item", "unit"]
+    codes_by_variable = registry.set_index("variable_id")[code_columns[1:]]
+    export_df = ranked[[*display_columns, "p_value", "variable_id"]].join(
+        codes_by_variable, on="variable_id"
+    )
+    export_df["target"] = labels_lookup.get(target, str(target))
+    export_df["target_variable_id"] = str(target)
+    export_df["generated_at"] = datetime.now(timezone.utc).isoformat()
+    export_df["package_version"] = export_package_version
+
+    config = {
+        "generated_at": export_df["generated_at"].iloc[0] if len(export_df) else None,
+        "package_version": export_package_version,
+        "target": labels_lookup.get(target, str(target)),
+        "domains (scope)": domains,
+        "year_from": year_from,
+        "year_to": year_to,
+        "area_codes (custom scope)": list(area_codes) if area_codes else "(none - all areas)",
+        "flag_filter": flag_filter,
+        "candidate lag (years)": lag,
+        "transform": transform,
+        "method": method,
+        "winsorize": winsorize,
+        "exclude_aggregates": exclude_aggregates,
+        "min_variable_coverage": min_variable_coverage,
+        "min_overlap": int(min_overlap),
+        "hide_mechanical": hide_mechanical,
+        "data_vintage (domain: cache pulled_at)": ", ".join(
+            f"{d}={(domain_manifest_entry(d) or {}).get('pulled_at', 'unknown')}" for d in domains
+        ),
+    }
+    column_notes = {
+        "r": "Pearson or Spearman coefficient (method) under the active transform.",
+        "n": "Shared (area, year) cells the coefficient rests on.",
+        "n_areas / n_years": "Distinct countries/years in that overlap - a more conservative signal than n alone.",
+        "year_min / year_max": "Earliest/latest year in the overlap.",
+        "ci_lower / ci_upper": "95% CI for r (Fisher z-transform, n_eff=n_areas); blank where n_areas<=3.",
+        "bh_significant": (
+            "Benjamini-Hochberg flag at 5% FDR across this list - a screening aid, "
+            "not a confirmatory result."
+        ),
+        "official_share": (
+            "Share of the raw-level overlap flagged 'official' on both sides - low "
+            "alongside a high r means the correlation may partly restate an FAO "
+            "estimation rule; see the flag_filter sidebar setting."
+        ),
+        "target_missing_n": "Eligible cells (this target's own countries/years) where the target is missing.",
+        "gap_fill_n / gap_fill_share": "Of those, how many/what share this candidate is present for.",
+        "gap_fill_recent_share": "The same share over the cache's most recent 5 years.",
+        "imputation_score": "|r| x gap_fill_share - a heuristic ranking aid, not a validated score.",
+        "relationship": "Whether this pair is related by definition (identity/same_item/derived_domain/none).",
+        "median_r / iqr_r": (
+            f"Median/interquartile range of this pair's own per-country r "
+            f"(countries with >= {MIN_COUNTRY_YEARS} shared years); blank beyond the top "
+            f"{TOP_N_CANDIDATES} candidates, not computed for the rest."
+        ),
+        "same_sign_share / n_countries": (
+            "Share of qualifying countries whose own r shares the pooled r's sign, "
+            "and how many countries qualified."
+        ),
+    }
+    about = build_about_sheet(config, column_notes)
+
     csv_col, xlsx_col = st.columns(2)
     csv_col.download_button(
         "Download CSV",
@@ -156,7 +700,230 @@ if target is not None:
     )
     xlsx_col.download_button(
         "Download Excel",
-        data=to_excel_bytes(export_df),
+        data=to_excel_bytes(export_df, about=about),
         file_name=timestamped_filename("correlates_of_one", "xlsx"),
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+    # Out-of-sample backtest (review item B3): a simple, transparent
+    # benchmark for whether a candidate could actually stand in for missing
+    # target values - distinct from, and much simpler than, correlation
+    # strength alone. Placed ahead of the row-selection detail panel below
+    # (which can `st.stop()` the script when no row is selected) so it
+    # always renders regardless of whether a row is currently selected.
+    st.subheader("Test as a predictor")
+    st.caption(
+        "A simple, transparent out-of-sample benchmark: how well could each "
+        "candidate actually fill in missing values of the target, on raw "
+        "levels, using a holdout of the target's own observed cells? This "
+        "is a screening aid, not a validation of any specific imputation "
+        "pipeline, and differs from the imputation methods used in FAO's "
+        "production systems."
+    )
+    backtest_candidates = st.multiselect(
+        "Candidates to test (up to 5)",
+        options=list(ranked["variable_id"]),
+        format_func=lambda v: labels_lookup.get(v, str(v)),
+        max_selections=5,
+    )
+    backtest_scheme = st.radio(
+        "Holdout scheme",
+        BACKTEST_HOLDOUT_SCHEMES,
+        format_func=lambda s: (
+            "Random 10% of the target's observed cells"
+            if s == "random"
+            else "Each country's last 3 observed years"
+        ),
+        horizontal=True,
+    )
+    if not backtest_candidates:
+        st.caption("Select up to five candidates above to run the backtest.")
+    else:
+        backtest_tables = []
+        for backtest_candidate in backtest_candidates:
+            candidate_label = labels_lookup.get(backtest_candidate, str(backtest_candidate))
+            if backtest_candidate not in raw.variables:
+                st.warning(
+                    f"{candidate_label} isn't present in the raw cache under the "
+                    "active filters, so it can't be backtested."
+                )
+                continue
+            backtest_result = run_backtest(
+                raw.values[:, raw_target_index],
+                raw.values[:, raw.variables.index(backtest_candidate)],
+                raw.observation_keys,
+                scheme=backtest_scheme,
+                seed=BACKTEST_SEED,
+            )
+            backtest_result.insert(0, "candidate", candidate_label)
+            backtest_tables.append(backtest_result)
+        if backtest_tables:
+            st.dataframe(
+                pd.concat(backtest_tables, ignore_index=True),
+                width="stretch",
+                hide_index=True,
+            )
+            st.caption(
+                "mae: mean absolute error (target's own units). mdape: median "
+                "absolute percentage error. coverage: share of holdout cells the "
+                "method could predict at all. `ratio`/`log_linear` are fitted on "
+                "training cells only; `carry_forward`/`linear_interpolation`/"
+                "`country_trend` are simple baselines that ignore the candidate "
+                "entirely, for comparison."
+            )
+
+    # Detail panel (review item B2): a scatter of the selected correlate,
+    # plus a country-level time-series overlay in raw levels - the two
+    # checks the README's "Reading a coefficient with confidence" section
+    # asks for (the scatter, and whether the relationship holds within
+    # individual countries) that this page previously offered neither of.
+    selected_rows = event.selection.rows if event is not None else []
+    if not selected_rows:
+        st.caption("Select a row above to see a scatter and country time series for that pair.")
+        st.stop()
+
+    candidate = ranked.iloc[selected_rows[0]]["variable_id"]
+    st.subheader(f"{labels_lookup.get(target, str(target))} vs {labels_lookup.get(candidate, str(candidate))}")
+
+    try:
+        values_a, values_b, pair_keys = rebuild_pair_series(
+            target,
+            candidate,
+            exclude_aggregates=exclude_aggregates,
+            transform=transform,
+            method=method,
+            winsorize=winsorize,
+            year_from=year_from,
+            year_to=year_to,
+            area_codes=list(area_codes) if area_codes else None,
+            flag_filter=flag_filter,
+        )
+    except ValueError:
+        st.warning(
+            "One of these variables isn't present in the cache under the active "
+            "settings (e.g. it only appears in aggregate areas, which are "
+            "currently excluded), so it can't be plotted here."
+        )
+        st.stop()
+
+    scatter = scatter_dataframe(values_a, values_b, pair_keys)
+    detail_r, detail_n = recompute_r_n(scatter)
+    st.caption(
+        f"transform = **{transform}**, method = **{method}** - r = {detail_r:.3f}, "
+        f"n = {detail_n:,} on these {len(scatter):,} plotted points."
+    )
+
+    if method == "spearman":
+        # The ranked list's own r ranks each variable's whole column once
+        # (transform.transforms.rank_transform), an approximation for speed
+        # (review item C); re-fetching under method="pearson" skips that
+        # step, giving the raw transformed values exact_spearman then ranks
+        # fresh within just this pair's overlap.
+        raw_a, raw_b, raw_keys = rebuild_pair_series(
+            target, candidate, exclude_aggregates=exclude_aggregates, transform=transform,
+            method="pearson", winsorize=winsorize,
+            year_from=year_from, year_to=year_to,
+            area_codes=list(area_codes) if area_codes else None,
+            flag_filter=flag_filter,
+        )
+        exact_r = exact_spearman(scatter_dataframe(raw_a, raw_b, raw_keys))
+        st.caption(
+            f"Exact Spearman on this pair's own overlap (re-ranked from scratch): "
+            f"r = {exact_r:.3f}, vs the whole-column-ranking approximation above: "
+            f"r = {detail_r:.3f}."
+        )
+
+    level_a, level_b, level_keys = rebuild_pair_series(
+        target, candidate, exclude_aggregates=exclude_aggregates, transform="levels",
+        method="pearson", winsorize=0.0,
+        year_from=year_from, year_to=year_to,
+        area_codes=list(area_codes) if area_codes else None,
+        flag_filter=flag_filter,
+    )
+
+    # Residual-based validation (review item B5): a robust fit flags the
+    # country-years that stand out most from the relationship, for a data
+    # reviewer to look at - not to exclude anything, just to surface it.
+    # x_raw/y_raw are the same cells' raw levels (from the levels rebuild
+    # above), looked up by observation key since the levels series can have
+    # a different NaN pattern than the transformed one (e.g. logdiff has no
+    # value at all in a country's first in-scope year, levels does).
+    level_lookup_a = dict(zip(level_keys, level_a))
+    level_lookup_b = dict(zip(level_keys, level_b))
+    scatter_x_raw = np.array([level_lookup_a.get(k, np.nan) for k in pair_keys])
+    scatter_y_raw = np.array([level_lookup_b.get(k, np.nan) for k in pair_keys])
+    flagged = compute_residuals(values_a, values_b, scatter_x_raw, scatter_y_raw, pair_keys)
+
+    st.altair_chart(residual_highlighted_scatter(scatter, flagged), use_container_width=True)
+
+    if not flagged.empty:
+        st.caption(
+            f"{len(flagged)} country-year(s) with the largest standardised residuals "
+            "from a robust (Theil-Sen) fit, highlighted above in red - a data-quality "
+            "screening aid, not a claim that these points are wrong. `x`/`y` are the "
+            "transformed values the fit used; `x_raw`/`y_raw` are the same cells' raw "
+            "levels for context."
+        )
+        st.dataframe(
+            flagged[["area", "year", "x_raw", "y_raw", "x", "y", "standardized_residual", "flag"]],
+            width="stretch",
+            hide_index=True,
+        )
+        pair_slug = re.sub(
+            r"[^A-Za-z0-9]+", "_",
+            f"{labels_lookup.get(target, str(target))}_vs_"
+            f"{labels_lookup.get(candidate, str(candidate))}",
+        ).strip("_")[:80]
+        st.download_button(
+            "Download for data review",
+            data=to_csv_bytes(flagged),
+            file_name=timestamped_filename(f"data_review_{pair_slug}", "csv"),
+            mime="text/csv",
+        )
+
+    # Per-country correlation spread for this specific pair (review item
+    # A6): a small distribution alongside the pooled r/n above, showing how
+    # consistent the relationship is across individual countries.
+    candidate_per_country_r = per_country_correlations(values_a, values_b, pair_keys)
+    if len(candidate_per_country_r) > 0:
+        spread_summary = summarize_country_spread(candidate_per_country_r, detail_r)
+        st.caption(
+            f"Per-country correlation (countries with >= {MIN_COUNTRY_YEARS} shared "
+            f"years): median r = {spread_summary['median_r']:.3f}, "
+            f"IQR = {spread_summary['iqr_r']:.3f}, "
+            f"{spread_summary['same_sign_share']:.0%} of "
+            f"{spread_summary['n_countries']} countries share the pooled r's sign."
+        )
+        st.altair_chart(
+            country_correlation_histogram(candidate_per_country_r), use_container_width=True
+        )
+    else:
+        st.caption(
+            f"No country has at least {MIN_COUNTRY_YEARS} shared years with this pair, "
+            "so a per-country breakdown can't be shown."
+        )
+
+    areas_with_both = sorted(
+        {
+            key[0]
+            for key, a, b in zip(level_keys, level_a, level_b)
+            if not (np.isnan(a) or np.isnan(b))
+        }
+    )
+    if not areas_with_both:
+        st.info("No country has both variables present, so no time series can be shown.")
+    else:
+        area_choice = st.selectbox(
+            "Country (time series in raw levels, each indexed to 100 at its first "
+            "shared year - the two variables are rarely on comparable scales)",
+            areas_with_both,
+        )
+        time_series = indexed_time_series(level_a, level_b, level_keys, area_choice)
+        if time_series.empty:
+            st.info(f"No shared years for {area_choice}.")
+        else:
+            st.line_chart(
+                time_series.set_index("year")[["a_index", "b_index"]].rename(
+                    columns={"a_index": "target", "b_index": "predictor"}
+                )
+            )

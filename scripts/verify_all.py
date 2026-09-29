@@ -5,7 +5,7 @@ Runs the four per-milestone verification scripts in the order they depend
 on each other's artifacts, so the whole application can be checked in one
 command instead of milestone by milestone:
 
-    .venv\\Scripts\\python.exe verify_all.py
+    .venv\\Scripts\\python.exe scripts\\verify_all.py
 
     verify_milestone2.py  - builds the QCL cache, inspects it directly.
     verify_milestone3.py  - builds the correlation store from that cache.

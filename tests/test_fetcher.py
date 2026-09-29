@@ -10,24 +10,11 @@ import requests
 
 from faostat_corr.access.fetcher import (
     BULK_INDEX_URL,
+    RAW_COLUMNS,
     DuplicateRowsError,
+    _normalize_flag_column,
     fetch_domain,
 )
-
-RAW_COLUMNS = [
-    "Domain Code",
-    "Domain",
-    "Area Code",
-    "Area",
-    "Element Code",
-    "Element",
-    "Item Code",
-    "Item",
-    "Year Code",
-    "Year",
-    "Unit",
-    "Value",
-]
 
 
 class FakeAuth:
@@ -53,6 +40,7 @@ def _item_frame(item_code: str, item_label: str, n_rows: int = 2) -> pd.DataFram
                 2020 + i,
                 "t",
                 str(100.0 + i),
+                "A",
             ]
             for i in range(n_rows)
         ],
@@ -370,3 +358,84 @@ def test_bulk_file_location_raises_for_unknown_domain(monkeypatch):
 
     with pytest.raises(ValueError, match="No bulk-download entry"):
         fetch_domain(FakeAuth(), "SOME_OTHER_DOMAIN", source="bulk")
+
+
+# --- Observation flags (review item A1) -------------------------------------
+
+
+def test_fetch_one_requests_show_flags(monkeypatch):
+    """Without show_flags=True, faostat.get_data_df never asks the API for
+    the flag at all (confirmed by reading the installed package's source -
+    it gates a query parameter the request otherwise omits), so this must
+    always be passed, not merely relied on as a default."""
+    from faostat_corr.access.fetcher import _fetch_one
+
+    captured_kwargs = {}
+
+    def fake_get_data_df(domain_code, pars=None, **kwargs):
+        captured_kwargs.update(kwargs)
+        return _item_frame("15", "Wheat")
+
+    monkeypatch.setattr("faostat_corr.access.fetcher.faostat.get_data_df", fake_get_data_df)
+
+    _fetch_one(FakeAuth(), "QCL", {"item": "15"})
+
+    assert captured_kwargs.get("show_flags") is True
+
+
+def test_normalize_flag_column_fills_blank_and_nan_with_empty_string():
+    df = pd.DataFrame({"Flag": ["A", None, float("nan"), "E", " "]})
+    result = _normalize_flag_column(df, "QCL", source="api")
+    assert list(result["Flag"]) == ["A", "", "", "E", ""]
+
+
+def test_normalize_flag_column_renames_a_differently_cased_flag_column():
+    df = pd.DataFrame({"flag": ["A", "E"]})
+    result = _normalize_flag_column(df, "QCL", source="api")
+    assert "Flag" in result.columns
+    assert "flag" not in result.columns
+    assert list(result["Flag"]) == ["A", "E"]
+
+
+def test_normalize_flag_column_raises_clearly_when_no_flag_column_present():
+    df = pd.DataFrame({"Value": [1.0, 2.0]})
+    with pytest.raises(ValueError, match="No 'Flag' column found"):
+        _normalize_flag_column(df, "QCL", source="api")
+
+
+def test_fetch_domain_api_path_normalizes_blank_and_nan_flags(monkeypatch):
+    """End to end through fetch_domain (not just _normalize_flag_column
+    directly): a real API response's missing/blank flag - used for official
+    values and for older data with no flag recorded at all - must come out
+    as "" in the cached frame, never NaN."""
+
+    def fake_get_data_df(domain_code, pars=None, **kwargs):
+        frame = _item_frame("15", "Wheat", n_rows=3)
+        frame["Flag"] = ["A", None, ""]
+        return frame
+
+    def fake_get_par(domain_code, par):
+        return {"Wheat": "15"}
+
+    monkeypatch.setattr("faostat_corr.access.fetcher.faostat.get_data_df", fake_get_data_df)
+    monkeypatch.setattr("faostat_corr.access.fetcher.faostat.get_par", fake_get_par)
+    monkeypatch.setattr("faostat_corr.access.fetcher.time.sleep", lambda *_: None)
+
+    result, source = fetch_domain(FakeAuth(), "QCL", source="api")
+
+    assert source == "api"
+    assert list(result["Flag"]) == ["A", "", ""]
+    assert result["Flag"].dtype == object
+
+
+def test_fetch_domain_bulk_flag_values_pass_through(monkeypatch):
+    """BULK_CSV's rows are flagged "A" (official) - the bulk path must keep
+    this column (RAW_COLUMNS now includes "Flag"), not silently drop it as
+    it did before this column existed there."""
+    _install_fake_bulk_requests(monkeypatch, domain_code="RFN")
+
+    result, source = fetch_domain(FakeAuth(), "RFN", source="bulk")
+
+    assert source == "bulk"
+    assert "Flag" in result.columns
+    assert set(result["Flag"]) == {"A"}

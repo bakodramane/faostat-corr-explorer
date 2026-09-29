@@ -151,5 +151,5 @@ def test_no_session_state_collision_between_home_and_leaderboard_widgets(monkeyp
 
     # Home's own defaults again - not "log"/12 from earlier, and not
     # Leaderboard's 7.
-    assert home_transform_again.value == "growth"
+    assert home_transform_again.value == "logdiff"
     assert home_overlap_again.value == 30

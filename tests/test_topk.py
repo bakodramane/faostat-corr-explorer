@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from faostat_corr.engine.correlate import correlate_one_vs_all, masked_pearson
+from faostat_corr.engine.relationships import build_relationship_lookup
 from faostat_corr.engine.topk import build_topk_blocks
 
 
@@ -71,6 +72,122 @@ def test_blocked_topk_respects_top_k_limit():
 
     counts = result.groupby("var_a").size()
     assert (counts <= 2).all()
+
+
+# --- mechanical relationships (review item A4) -----------------------------
+
+WHEAT_AREA = ("QCL", "5312", "15")
+WHEAT_PRODUCTION = ("QCL", "5510", "15")  # identity pair with WHEAT_AREA
+MAIZE_PRODUCTION = ("QCL", "5510", "56")  # unrelated to either wheat variable
+
+
+def _identity_registry() -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "variable_id": WHEAT_AREA,
+                "domain_code": "QCL",
+                "item_code": "15",
+                "item": "Wheat",
+                "element": "Area harvested",
+            },
+            {
+                "variable_id": WHEAT_PRODUCTION,
+                "domain_code": "QCL",
+                "item_code": "15",
+                "item": "Wheat",
+                "element": "Production",
+            },
+            {
+                "variable_id": MAIZE_PRODUCTION,
+                "domain_code": "QCL",
+                "item_code": "56",
+                "item": "Maize",
+                "element": "Production",
+            },
+        ]
+    )
+
+
+def _identity_matrix() -> np.ndarray:
+    # Column 0 (wheat area) and column 1 (wheat production, an identity pair
+    # with it) are near-perfectly correlated - the strongest relationship in
+    # the matrix by construction. Column 2 (maize production, unrelated) is
+    # only moderately correlated with column 0, so it is the clear second
+    # choice once the identity pair is out of the running.
+    rng = np.random.default_rng(29)
+    n = 200
+    base = rng.normal(size=n)
+    col0 = base
+    col1 = base + rng.normal(scale=0.01, size=n)  # near-identical to col0
+    col2 = base + rng.normal(scale=1.5, size=n)  # a genuinely weaker relationship
+    return np.stack([col0, col1, col2], axis=1).astype(np.float32)
+
+
+def test_mechanical_exclude_drops_identity_pair_and_backfills_next_best():
+    matrix = _identity_matrix()
+    variables = [WHEAT_AREA, WHEAT_PRODUCTION, MAIZE_PRODUCTION]
+    lookup = build_relationship_lookup(_identity_registry())
+
+    blocks = list(
+        build_topk_blocks(
+            matrix,
+            variables,
+            top_k=1,
+            block_size=3,
+            min_overlap=1,
+            mechanical="exclude",
+            relationship_lookup=lookup,
+        )
+    )
+    result = pd.concat(blocks, ignore_index=True)
+
+    wheat_area_row = result[result["var_a"] == WHEAT_AREA].iloc[0]
+    # Without exclusion the top-1 would be WHEAT_PRODUCTION (near-perfectly
+    # correlated); excluded, MAIZE_PRODUCTION takes the one available slot.
+    assert wheat_area_row["var_b"] == MAIZE_PRODUCTION
+    assert wheat_area_row["relationship"] == "none"
+    # Every stored row is "none" under exclude mode - nothing else survives.
+    assert (result["relationship"] == "none").all()
+
+
+def test_mechanical_tag_keeps_identity_pair_and_records_its_class():
+    matrix = _identity_matrix()
+    variables = [WHEAT_AREA, WHEAT_PRODUCTION, MAIZE_PRODUCTION]
+    lookup = build_relationship_lookup(_identity_registry())
+
+    blocks = list(
+        build_topk_blocks(
+            matrix,
+            variables,
+            top_k=1,
+            block_size=3,
+            min_overlap=1,
+            mechanical="tag",
+            relationship_lookup=lookup,
+        )
+    )
+    result = pd.concat(blocks, ignore_index=True)
+
+    wheat_area_row = result[result["var_a"] == WHEAT_AREA].iloc[0]
+    assert wheat_area_row["var_b"] == WHEAT_PRODUCTION
+    assert wheat_area_row["relationship"] == "identity"
+
+    maize_row = result[result["var_a"] == MAIZE_PRODUCTION].iloc[0]
+    assert maize_row["relationship"] == "none"
+
+
+def test_no_relationship_lookup_classifies_every_row_as_none():
+    """A caller passing no lookup (the default) gets the pre-A4 behaviour
+    back exactly, just with an always-"none" relationship column."""
+    rng = np.random.default_rng(31)
+    variables = ["a", "b", "c"]
+    matrix = rng.normal(size=(30, 3)).astype(np.float32)
+
+    blocks = list(build_topk_blocks(matrix, variables, top_k=5, block_size=2, min_overlap=1))
+    result = pd.concat(blocks, ignore_index=True)
+
+    assert (result["relationship"] == "none").all()
 
 
 def test_correlate_one_vs_all_agrees_with_blocked_topk_for_same_pair():

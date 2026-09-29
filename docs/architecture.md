@@ -56,17 +56,23 @@ Most FAOSTAT series trend upward and scale with country size. Correlating raw **
 |---|---|---|
 | `levels` | raw values | baseline; interpret with caution |
 | `log` | natural log of positive values | tames scale, keeps trend |
-| `growth` | year-on-year % change within country | removes common trend; good default for "predictive co-movement" |
-| `diff` | first difference within country | removes trend without ratio instability at low bases |
-| `within` | two-way residuals: demean by country and by year | isolates co-movement net of country size and global year effects |
+| `growth` | year-on-year % change within country | removes common trend; can be dominated by a small prior-year base |
+| `logdiff` | year-on-year log difference within country | removes common trend; symmetric and bounded, unlike `growth` - the default (v0.2.0, review item A2) |
+| `diff` | first difference within country | removes trend without `growth`'s low-base ratio instability |
+| `within` | two-way residuals: demean by country and by year (exact two-way demeaning via alternating projections, v0.2.0 - see below) | isolates co-movement net of country size and global year effects |
+| `within_log` | `within`, applied to log-transformed values (v0.2.0) | as `within`, but avoids large producers dominating residual variance |
 | `rank` | rank-transform (feeds Spearman) | robust to non-linearity and outliers |
 
-**Recommended default:** `growth` or `within`, with Spearman available as a robustness check. The app must make the transform visible and switchable, never silent.
+**Recommended default:** `logdiff` or `within_log`, with Spearman available as a robustness check. The app must make the transform visible and switchable, never silent.
+
+**Winsorisation** (v0.2.0, review item A2): any transform's output can optionally be clipped at each column's own `[limit, 1-limit]` quantiles (computed from that column's own non-missing values) before correlating, default limit `0.01`. This bounds how much a single extreme cell - most often produced by `growth` at a small prior-year base, but possible after any transform - can dominate that column's variance once standardised, and therefore how much it alone can drive a pairwise coefficient. `limit = 0` disables it. Applied after the transform and before ranking (for Spearman), so it composes with every transform and with both methods.
+
+**Exact two-way demeaning** (v0.2.0, review item A3): `within` and `within_log` compute their residual by alternating projections - subtract the current area-group mean, then the current year-group mean, repeat until the largest remaining change is below a small tolerance or 50 rounds - rather than the textbook closed form `x_it - mean_i - mean_t + grand_mean`. That closed form is exact only for a *balanced* panel (every area-year cell present); FAOSTAT panels are unbalanced (countries start and stop reporting in different years), and on an unbalanced panel the closed form leaves the residual with nonzero area and year means. Alternating projections converges to the residual that is mean-zero within every area and every year simultaneously - the correct two-way within-transformed residual for both balanced and unbalanced panels - and reduces to the closed form's own answer when the panel happens to be balanced.
 
 ### 3.2 Correlation methods
 
 - **Pearson** on the chosen transform.
-- **Spearman** implemented as Pearson on rank-transformed columns (average ranks for ties). Robust to monotonic non-linearity and to the heavy tails common in agricultural data.
+- **Spearman** implemented as Pearson on rank-transformed columns (average ranks for ties). Robust to monotonic non-linearity and to the heavy tails common in agricultural data. Each column is ranked once, over its own whole extent, before the masked pairwise-complete machinery slices the result to a specific pair's shared overlap - an approximation, traded for the speed of reusing Pearson's own single-pass machinery rather than re-ranking per pair, that matches an exact Spearman closely when a pair's overlap is close to each variable's full extent and can drift when the overlap is a small, uneven subset of either one's range (v0.2.0, review item C). The dashboard's detail panel for a selected pair also computes the exact value (ranked fresh within just that pair's overlap) for comparison.
 
 ### 3.3 Aggregate-area handling
 
@@ -82,6 +88,78 @@ FAOSTAT area lists mix individual countries with aggregates (regions, income gro
 - With thousands of pairs, many high correlations arise by chance (multiple testing). Results are exploratory feature-selection aids, not confirmatory findings.
 - Correlation is not causation and a high correlate is not guaranteed to be a good imputation predictor out of sample; coverage and stability matter.
 - Value domains carry nominal-vs-real and currency effects; the transform choice partly mitigates this.
+
+### 3.6 Relationships by definition (v0.2.0, review item A4)
+
+Some of the strongest pairs in a leaderboard are related by construction rather than by any genuine co-movement, and crowd out informative pairs from a bounded top-K:
+
+- **identity** - same domain, same item, two elements that are definitionally linked (yield = production ÷ area-or-stock, e.g. `Area harvested` / `Production` / `Yield` for a crop, or `Producing Animals/Slaughtered` / `Production` / `Yield or Carcass Weight` for livestock). Matched on the element *label* text already present in the cached data, not a numeric code.
+- **same_item** - the same item code *and* item label in two different domains. Checking the label as well as the code, rather than assuming two domains' item classifications align on a shared numeric code, is deliberate: a coincidental code collision between two domains describing different things must not be flagged as the same item.
+- **derived_domain** - one domain computed from another for the same item (Value of Production or a Production Index, both derived from QCL's own quantities).
+
+`engine.relationships.classify_pair` returns one of `identity`, `same_item`, `derived_domain`, or `none`, from a lookup built once per build (`build_relationship_lookup`) over whichever domains are in scope - self-verifying against the data actually being correlated, rather than a fixed compatibility table for FAOSTAT's full domain catalogue. `engine.topk.build_topk_blocks` applies this before top-K selection: `mechanical="exclude"` (the default) sets a classified pair's `r` to `NaN` before ranking, so the freed slot goes to the next-best genuinely unrelated pair; `mechanical="tag"` keeps it, ranked as normal, with its class recorded in the store's `relationship` column. Both the explorer and the leaderboard offer a "hide pairs related by definition" toggle, which only has visible effect against a `tag`-mode store (an `exclude`-mode store never stores anything else).
+
+### 3.7 Data vintage and build provenance (v0.2.0, review item C)
+
+Every build records, alongside its `config_hash`, which pull of each in-scope domain (`pulled_at` from the cache manifest) it was computed from, the installed package version, a build timestamp, and (v0.3.0, review item B6) the `mechanical` setting it ran with. `config_hash` alone answers "has this exact configuration been built", but not "was it built from the data that is in the cache *now*" - after an incremental `refresh` moves a domain's manifest entry on, a configuration that still matches on scope/transform/method/thresholds would otherwise keep serving the old build indefinitely, since nothing about the hash changed. `cli.correlate` compares a stored configuration's recorded vintage against the current manifest before trusting a hash match, and rebuilds automatically when the cache has moved on, without requiring `--force`. The leaderboard shows a configuration's build time and warns when its recorded vintage no longer matches the current cache, for the same reason surfaced in the CLI. `mechanical` (`exclude`/`tag`) has been part of `config_hash` since v0.2.0 but was not itself a stored column until v0.3.0 - without it, a build's own mechanical-pair setting could not be recovered from a `config_hash` alone (short of re-hashing every combination), which the export's `About` sheet needs to state plainly (§8).
+
+### 3.8 Overlap diagnostics and uncertainty (v0.3.0, review item A5)
+
+`r` and `n` alone can hide that a coefficient rests on a handful of countries reporting many years each, rather than a broad cross-section - a materially weaker basis for a pooled correlation even at a respectable `n`. For each candidate in the explorer's ranked list, `engine.correlate.one_vs_all_ranked` additionally computes:
+
+- `n_areas`/`n_years` - the distinct countries/years within the pair's shared overlap. Computed via an indicator-matrix product rather than a loop: form the overlap mask (target present AND candidate present, observations × candidates), left-multiply by an areas × observations (or years × observations) 0/1 indicator matrix to get area-by-candidate (or year-by-candidate) presence counts, then count each column's non-zero entries.
+- `year_min`/`year_max` - the overlap's calendar extent.
+- A 95% confidence interval for `r`, via the Fisher z-transform with `n_eff = n_areas` (`engine.significance.fisher_z_interval`) - deliberately the more conservative of `n_areas`/`n`, since FAOSTAT cells cluster by country rather than behaving as independent draws. Left blank where `n_eff <= 3` (the z-transform's standard error is undefined at `n_eff <= 3`, and any interval below that is too wide to be informative regardless).
+- A Benjamini-Hochberg flag at 5% false discovery rate (`engine.significance.benjamini_hochberg_flags`) across the p-values of every candidate shown in the same ranked list - a screening aid for the multiple-testing problem inherent in ranking many simultaneous candidates, not a confirmatory per-pair test.
+
+Both the CI and the BH procedure are implemented against Python's standard library (`math.erf` for the normal CDF) rather than scipy, matching the rest of the engine's zero-scipy-dependency stance (§3.2's Spearman note; §7).
+
+### 3.9 Gap-coverage score (v0.3.0, review item B1)
+
+A strong correlate is only useful for imputation if it is actually populated where the target is missing. `engine.coverage.gap_coverage` measures this directly, on the *raw, untransformed* presence pattern (an imputer needs the candidate's actual level, not whatever a transform happens to leave non-NaN at a given cell):
+
+- `target_missing_n` - cells where the target is missing, restricted to the target's own eligible scope: countries where it has at least one observation, and years from its own first reported year to the cache's last year. A country the target never reports for, or a year before it starts, is not a "gap" - it was never in scope for the target to begin with.
+- `gap_fill_n`/`gap_fill_share` - of those eligible missing cells, how many/what share the candidate is present for.
+- `gap_fill_recent_share` - the same share restricted to the most recent five years of the grid, since a predictor's *current* coverage often matters more for imputation than its coverage decades ago.
+- `imputation_score = |r| × gap_fill_share` - a heuristic ranking aid combining strength of relationship with practical usability as a predictor, not a validated score.
+
+Shown as four sortable columns in the explorer, alongside `r`/`n` and the diagnostics from §3.8, and included in every export (§8).
+
+### 3.10 Region, year, and area-group scoping (v0.4.0, extended v0.5.1, review item B4)
+
+`transform.filters.filter_by_year_range`/`filter_by_area_codes` narrow the (area, year) grid before anything else - a row filter applied at the same point as aggregate-area exclusion and coverage filtering (§3.3/§3.4), so the per-variable property (§2.2) holds and a year-on-year transform (`logdiff`/`growth`/`diff`) still loses the scoped window's own first year (it needs a prior year to difference against, and this filter has, by construction, removed any earlier one). A custom area scope comes from a CSV of area codes (`transform.filters.read_area_codes_csv`, shared between the CLI's `--areas-file` and the app's file-uploader widget, since `pandas.read_csv` accepts a path or a file-like buffer identically). `year_from`/`year_to`/`area_scope` are part of `compute_config_hash` and new store columns, `NULL` for a pre-v0.4.0 row exactly like every other provenance column (§3.7).
+
+**Area-group membership** (a named region, income group, or other FAO-defined group) is implemented as *resolving a group to its member area codes*, not as a separate filter: `transform.filters.area_codes_for_group` reads a FAOSTAT Country-Group CSV ("Country Group Code", "Country Group", "Country Code" - the schema FAO publishes region/group membership under, confirmed directly by the maintainer since this environment's network policy blocks fetching or verifying it live) and returns the member area codes for one named or coded group, which then flows through `filter_by_area_codes` exactly like a hand-supplied custom list. `transform.filters.list_area_groups` lists the distinct groups a file carries (for the app's selectbox); both raise a clear error naming what's wrong (a missing required column, or an unmatched group name against the groups actually present) rather than silently returning nothing - a country genuinely belongs to several groups at once (its region, an income group, and a catch-all like "World"), so an empty result from a genuine group name would otherwise be indistinguishable from a mistyped one. Both are supplied by upload rather than bundled or auto-fetched in this release, since this environment cannot verify FAO's file against a live source; the CLI's `--area-group-file`/`--area-group` and the app's second sidebar radio option ("Named region/group") are otherwise on equal footing with the plain custom-list path, sharing every downstream pipeline (`compute_config_hash`, the store, `app/rebuild.py`) with no changes needed there, since `area_codes` was already the common substrate.
+
+### 3.11 Out-of-sample backtest (v0.4.0, review item B3)
+
+`engine.backtest.run_backtest` is a simple, transparent benchmark for whether a candidate could actually stand in for a missing target value - distinct from, and much simpler than, the imputation methods FAO's production systems use. Operates on raw, untransformed levels throughout (a ratio or log-linear prediction is only meaningful in the variables' own units), with two holdout schemes (a fixed-seed random 10% of the target's observed cells; each country's own last three observed years), two models fitted on training cells only (a per-country ratio model, and a per-country log-linear model on `ln(target)` vs `ln(predictor)`, each falling back to one pooled fit below three training points for that country), and the baselines applicable to the scheme (carry-forward always; linear interpolation for the random scheme; a per-country linear trend for the last-years scheme, since interpolation has no later training point to interpolate towards there). Reports MAE, median absolute percentage error, and coverage (the share of holdout cells the method produced any prediction for) per method.
+
+### 3.12 Residual-based validation (v0.4.0, review item B5)
+
+`engine.residuals.compute_residuals` fits a robust (Theil-Sen) line on the selected pair's transformed values - per country where it has at least 8 shared points, one pooled line otherwise, the same fallback shape as §3.11's models - and lists the 25 country-years with the largest residual standardised by one *global* median absolute deviation (so the ranking is comparable across countries). Theil-Sen (the median of all pairwise slopes, sampled once full pairwise enumeration would be too costly) is robust to outliers by construction, unlike OLS's mean-based sensitivity to exactly the points this feature exists to find. Standardisation falls back to the standard deviation when the MAD itself is 0 but real spread exists (a near-perfect fit with a handful of true outliers has exactly this shape). A data-quality screening aid, not a claim that a flagged point is wrong - highlighted on the detail panel's scatter (`app.plotting.residual_highlighted_scatter`) and downloadable as a CSV named for data review.
+
+### 3.13 Per-country correlation spread (v0.4.0, review item A6)
+
+A pooled `r` can be dominated by a handful of large countries, or hold up unevenly across the panel - `engine.country_spread` measures this directly: `per_country_correlations` computes Pearson `r` separately within each country with at least 8 shared points, and `summarize_country_spread` reports the median, interquartile range, the share of qualifying countries whose own `r` shares the pooled `r`'s sign, and how many countries contributed. Computed only for the target's top 50 candidates (`country_spread_table`) - this per-country breakdown costs far more than the ranking itself, for a screening aid most candidates beyond the top 50 will never be looked at closely.
+
+### 3.14 Lagged predictors (v0.4.0, review item A7)
+
+`transform.transforms.lag_matrix` shifts every column so row (area, year) holds the original value at (area, year − lag), built on `_previous_year_values` generalised from its year-on-year transforms' own fixed lag of 1. The explorer applies this to every column *except* the target's own (restored to unlagged after shifting), then runs the unmodified §4.2 one-vs-all machinery - so the target's real values are correlated against each candidate's lagged ones without any change to the ranking engine itself. Explorer-only (a "Candidate lag" selector, 0-3 years) and scoped to the ranked list alone; never used for the correlation store's own top-K build, and never affects the detail panel below, which always shows the unlagged relationship.
+
+### 3.15 Store export (v0.4.0, review item B7)
+
+`storage.correlation_store.export_store_to_parquet` writes the store - optionally narrowed to one `config_hash` - to a parquet file via DuckDB's own `COPY ... TO ... (FORMAT PARQUET)`, so the export streams through DuckDB without ever materialising the whole table as a pandas DataFrame in this process. `faostat-corr export-store --out PATH [--config-hash HASH]` is the CLI entry point; `docs/r_example.R` reads the result with R's `arrow` package.
+
+### 3.16 Observation flags (v0.5.0, review item A1)
+
+FAOSTAT tags every reported cell with a one-letter Flag recording its provenance. `transform.flags.classify_flag` buckets each of the twelve documented codes into `official` (`A`, and blank - which predates flagging), `estimated_or_imputed` (`E`/`F`/`I` - a value FAO or a receiving agency derived rather than directly observed), or `other` (everything else: missing-value markers, a time-series break, a provisional or low-reliability figure, or an external-organisation figure) - the module docstring records the reasoning for each code, including the one genuinely debatable call (`P`, provisional). An unrecognised code classifies as `other` and logs once, rather than raising, since FAOSTAT's own flag list is not guaranteed stable.
+
+`transform.flags.filter_by_flag` is a row filter at the same point as year/area scoping (§3.10) - after aggregate-area exclusion, before the coverage filter - so the per-variable property (§2.2) holds and a correlation partly reflecting FAO's own derivation rule (e.g. production from an assumed yield) can be checked directly by excluding the cells that rule produced. `"all"` (the default) is a no-op even against a cache with no Flag column at all, so a store or explorer session predating this feature is unaffected; `"exclude_estimated"`/`"official_only"` require a Flag column and raise a clear error otherwise, naming the fix (`faostat-corr build`/`refresh`). `flag_filter` is part of `compute_config_hash` and a new store column, `NULL` for a pre-v0.5.0 row like every other provenance column (§3.7).
+
+The `official_share` diagnostic (`engine.correlate.official_share_one_vs_all`) extends the §4.2 masked-matrix-algebra style to a second matrix: given `official_matrix`, a 1.0/0.0/NaN indicator built by `transform.wide.build_official_matrix` cell-for-cell aligned with the value matrix (1.0 where a cell's Flag classifies as official, NaN wherever the value matrix itself is NaN), the share of a candidate's pairwise-complete overlap with the target that is official on both sides is `(O_target)ᵀ · O_candidate / n` - the same `n` `correlate_one_vs_all` itself returns. Built on raw levels (a Flag describes one raw observation, not a transformed value), so for a differenced transform (`logdiff` etc.) this is a proxy for the cells actually feeding a transformed correlation, not an exact per-cell match - documented at both call sites. The explorer joins it into the ranked list by `variable_id`, the same pattern gap-coverage (§3.9) already uses for a raw-level diagnostic alongside a transformed-matrix ranking.
+
+The API fetch path (`access.fetcher._fetch_one`) previously never requested Flag data at all (the `faostat` package's `show_flags` defaults to `False`); it is now requested and normalised (`_normalize_flag_column`) into every returned frame, matching the bulk-download path, which already carried a Flag column but previously discarded it (`RAW_COLUMNS` didn't include it). This environment's network policy blocked reaching FAOSTAT directly throughout development, so the exact API response's Flag column label is inferred (matching the bulk path's confirmed `"Flag"` header) rather than live-verified; `_normalize_flag_column` raises a clear error naming the columns actually present if this turns out wrong, rather than silently mis-tagging data.
 
 ---
 
@@ -116,11 +194,14 @@ r[n < min_overlap] = NaN
 
 This is fully vectorised and fast. **Correlate-against-one** is the single-vector version and returns instantly even on very large scopes. Spearman uses the same machinery on rank-transformed columns.
 
+**Precision (v0.2.0, review item C):** standardisation keeps the *global* per-column sums above from overflowing float32, but does not on its own prevent *cancellation* in the `n·Sxy − Sx·Sy` form: a specific pair's pairwise-complete subset can still sit far from the columns' global means (an outlier-heavy transform, or simply an uneven subset), and with `n` in the thousands, subtracting two similar-magnitude float32 sums there can lose the underlying signal entirely. The five products above (`n`, `Sx`, `Sy`/`Sx` by symmetry, `Sxx`, `Syy`/`Sxx` by symmetry, `Sxy`) are accumulated in float64 for exactly this case, at the cost of the transient block-vs-full arrays this step itself holds - never the input matrix, and never the stored result, both of which stay float32.
+
 ### 4.3 Memory envelope
 
 - Common observation index ≈ 200 countries × ~65 years ≈ 13,000 rows.
 - A 20,000-column `float32` matrix ≈ 1 GB — loads on a workstation; one-vs-all is a matrix–vector product.
 - A full 20,000² result ≈ 1.6 GB — borderline but feasible; 50,000² needs blocking. Hence top-K persistence for the leaderboard and on-demand one-vs-all for the explorer.
+- The float64 accumulation above roughly doubles the transient peak of one block's own intermediate products during that step specifically (`block_size * n_vars * 8 bytes`, not `* 4`), not the stored top-K result or the input matrix, both of which are unaffected.
 
 ---
 
@@ -195,10 +276,10 @@ flowchart TB
 - **Correlation store** — DuckDB is the recommended engine: it queries large correlation tables fast, answers "top correlates of X" with a simple SQL filter, and needs no server. Parquet is a lighter alternative.
 
 ### 6.3 Transform layer
-Reshapes long data to the wide observation matrix, applies aggregate-area and coverage filters, then applies the selected transform and standardisation.
+Reshapes long data to the wide observation matrix, applies aggregate-area and coverage filters, then applies the selected transform, optional winsorisation (§3.1), and standardisation.
 
 ### 6.4 Correlation engine
-Implements §4.2 for Pearson and Spearman, the one-vs-all fast path for the explorer, and the blocked top-K builder for the leaderboard. Results are keyed by a hash of `(scope, transform, method, thresholds)` so a given configuration is computed once and cached.
+Implements §4.2 for Pearson and Spearman, the one-vs-all fast path for the explorer, and the blocked top-K builder for the leaderboard, which also classifies and (by default) excludes pairs related by definition (§3.6). Results are keyed by a hash of `(scope, transform, method, winsorisation limit, mechanical-pair setting, year/area scope, thresholds)` so a given configuration is computed once and cached; each build additionally records the data vintage and mechanical setting it was computed from (§3.7), checked separately from the hash before a cache hit is trusted. The one-vs-all path also computes overlap diagnostics, uncertainty (§3.8), gap-coverage (§3.9), and (v0.4.0) per-country correlation spread (§3.13) for the explorer's ranked list, and can run against a lagged candidate matrix (§3.14). `engine.backtest` (§3.11) and `engine.residuals` (§3.12) are separate, pair-scoped modules for the detail panel rather than part of this ranking path.
 
 ### 6.5 Application layer
 See §8.
@@ -220,11 +301,11 @@ A CLI that runs a full build (ingest → matrix → correlate → persist) and i
 
 ## 8. Dashboard specification
 
-- **Leaderboard** — sortable, filterable table of top variable pairs. Filters: source domain, target domain, transform, method, `min_overlap`. Each row shows both labels, `r`, `n`, and both domains. Clicking a pair opens a scatter of the two transformed series and a country-year overlay.
-- **Correlate-against-one** — a searchable variable picker, then a ranked list of correlates with `r` and `n`, a scatter for the selected correlate, and a time-series overlay. This is the core imputation-support view.
-- **Within-domain heatmap** — a correlation heatmap for a single chosen domain.
-- **Configuration panel** — transform, method, thresholds, aggregate-area toggle; changing these recomputes from cache where available.
-- **Export** — CSV and Excel of any visible table, with timestamped filenames.
+- **Leaderboard** — sortable, filterable table of top variable pairs, scoped to one stored build configuration at a time (transform/method/thresholds are fixed by that choice, not offered as separate filters that could contradict it). Filters: source domain, target domain, `min_overlap`, hide pairs related by definition (§3.6). Each row shows both labels, `r`, `n`, both domains, and the pair's relationship class. Clicking a pair opens a scatter of the two transformed series (and, for a Spearman-method row, the exact Spearman alongside the stored approximation, §3.2). The page also shows the active configuration's build time and warns when its recorded data vintage no longer matches the current cache (§3.7).
+- **Correlate-against-one** — cross-domain (v0.3.0, review item B2): a sidebar multiselect of cached domains (defaulting to QCL when present) sets the scope, with domain/element/item-search filters above a searchable variable picker whose options and ranked-list labels carry the domain code, e.g. `[QCL] Production - Wheat (t)`. The ranked list shows `r`, `n`, and relationship class, a "hide pairs related by definition" toggle, overlap diagnostics and uncertainty (v0.3.0, review item A5: `n_areas`/`n_years`/`year_min`/`year_max`, a 95% CI for `r` from the Fisher z-transform, and a Benjamini-Hochberg flag at 5% FDR — §3.8), a gap-coverage score for imputation (v0.3.0, review item B1: `target_missing_n`/`gap_fill_n`/`gap_fill_share`/`gap_fill_recent_share`/`imputation_score` — §3.9), year/custom-area scoping (v0.4.0 — §3.10), a candidate lag selector (v0.4.0 — §3.14), and a per-country correlation spread for the top 50 candidates (v0.4.0 — §3.13). Selecting a correlate opens a scatter of the two transformed series (with the exact-Spearman comparison for a Spearman-method result, residual outliers highlighted per §3.12, and a per-country correlation histogram), a country selector with a time-series overlay of the target and predictor in raw levels, each indexed to 100 at that country's first shared year, and a "Test as a predictor" out-of-sample backtest for up to five selected candidates (v0.4.0 — §3.11). This is the core imputation-support view.
+- **Within-domain heatmap** — a correlation heatmap for a single chosen domain, with the same year/custom-area scoping as the explorer (§3.10).
+- **Configuration panel** — transform, method, winsorisation limit, thresholds, aggregate-area toggle, year/area scope; changing these recomputes from cache where available.
+- **Export** — CSV and Excel on every page (v0.3.0, review item B6), self-describing: each variable's FAOSTAT codes and unit alongside its display label, every diagnostic column shown on screen, the full active configuration (transform, method, winsorisation, aggregates, coverage, min_overlap, year/area scope, and — where applicable — domain scope and the mechanical-pair filter), the data vintage per domain, the package version, and a generation timestamp, with timestamped filenames. The Excel export adds a second `About` sheet listing the configuration and a short note on reading each column. A separate `faostat-corr export-store` CLI command (v0.4.0 — §3.15) exports the whole correlation store to parquet, for analysis outside the app.
 
 ---
 
@@ -233,7 +314,7 @@ A CLI that runs a full build (ingest → matrix → correlate → persist) and i
 - **API → bulk fallback** — if the API is unavailable or rate-limited, fall back to bulk domain downloads.
 - **Offline mode** — if both are unavailable, operate on the cached parquet so the dashboard stays usable.
 - **Incremental refresh** — re-pull only domains whose manifest timestamp is older than a threshold.
-- **Correlation cache** — configuration-hashed results avoid recomputation.
+- **Correlation cache** — configuration-hashed results avoid recomputation, checked against the cache's current data vintage (§3.7) before a hash match is trusted, so a `refresh` cannot leave a stored configuration silently stale.
 
 ---
 
@@ -248,7 +329,9 @@ faostat-corr-explorer/
 │   ├── access/         # auth, catalogue, fetcher (API + bulk)
 │   ├── storage/        # cache, registry, correlation store
 │   ├── transform/      # wide matrix, filters, transforms
-│   ├── engine/         # masked correlation, one-vs-all, top-K
+│   ├── engine/         # masked correlation, one-vs-all, top-K, relationships,
+│   │                   # significance (CI/BH), coverage, backtest, residuals,
+│   │                   # country_spread
 │   ├── app/            # Streamlit dashboard
 │   └── cli.py          # build + refresh entry points
 ├── tests/

@@ -4,8 +4,15 @@ import numpy as np
 import pandas as pd
 
 from faostat_corr.storage.cache import load_area_registry_multi, load_raw_multi
-from faostat_corr.transform.filters import exclude_aggregate_areas, filter_by_variable_coverage
-from faostat_corr.transform.transforms import apply_transform, rank_transform
+from faostat_corr.transform.filters import (
+    exclude_aggregate_areas,
+    filter_by_area_codes,
+    filter_by_variable_coverage,
+    filter_by_year_range,
+)
+from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER, filter_by_flag
+from faostat_corr.transform.standardize import standardize_columns
+from faostat_corr.transform.transforms import apply_transform, rank_transform, winsorize_columns
 from faostat_corr.transform.wide import ObservationKey, VariableId, build_wide_matrix
 
 
@@ -16,27 +23,91 @@ def rebuild_transformed_matrix(
     min_variable_coverage: float,
     transform: str,
     method: str,
+    winsorize: float = 0.0,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: list[str] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
 ) -> tuple[np.ndarray, list[VariableId], list[tuple[str, int]]]:
     """Rebuild the transformed wide matrix under an exact build
-    configuration: the same load -> filter(aggregates) -> filter(coverage)
-    -> transform -> (rank if spearman) pipeline faostat_corr.cli.correlate
-    uses before standardising and running the blocked top-K builder.
+    configuration: the same load -> filter(aggregates) -> filter(area
+    scope) -> filter(year range) -> filter(flags) -> filter(coverage) ->
+    transform -> winsorize -> (rank if spearman) pipeline
+    faostat_corr.cli.correlate uses before standardising and running the
+    blocked top-K builder.
 
     Used by the leaderboard scatter to reproduce a stored row's exact
     points from its own recorded provenance, rather than from whatever a
     viewer's current widget state happens to be - a plain, testable
     function rather than inline page code so its output can be checked
     directly against a stored row's r/n.
+
+    year_from/year_to/area_codes (review item B4) narrow the (area, year)
+    grid before variable coverage is computed, so coverage reflects the
+    scoped grid, not the full one - a variable well-covered globally but
+    thin within the chosen scope should be dropped on that basis.
+    flag_filter (review item A1) narrows by observation provenance the same
+    way, applied at the same point cli.correlate applies it - after the area/
+    year scope, before coverage - so a variable whose coverage is thin once
+    estimated cells are excluded is dropped on that basis too.
     """
     raw = load_raw_multi(domains)
     if exclude_aggregates:
         raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
+    raw = filter_by_area_codes(raw, area_codes)
+    raw = filter_by_year_range(raw, year_from, year_to)
+    raw = filter_by_flag(raw, flag_filter)
     raw = filter_by_variable_coverage(raw, min_variable_coverage)
     wide = build_wide_matrix(raw)
     transformed = apply_transform(wide.values, wide.observation_keys, transform)
+    transformed = winsorize_columns(transformed, winsorize)
     if method == "spearman":
         transformed = rank_transform(transformed)
     return transformed, wide.variables, wide.observation_keys
+
+
+def rebuild_standardized_matrix(
+    domains: list[str],
+    *,
+    exclude_aggregates: bool,
+    min_variable_coverage: float,
+    transform: str,
+    method: str,
+    winsorize: float = 0.0,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: list[str] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
+) -> tuple[np.ndarray, list[VariableId], list[ObservationKey]]:
+    """rebuild_transformed_matrix, then standardize_columns - the exact
+    load -> filter -> transform -> winsorize -> (rank) -> standardise
+    sequence every build path shares (cli.correlate included), wrapped once
+    so the explorer can cache the whole thing as a single unit (review item
+    B2), keyed on its full configuration, rather than recomputing it on
+    every widget interaction. Intended for `st.cache_resource` rather than
+    `st.cache_data`: a multi-domain matrix can reach hundreds of megabytes,
+    and cache_resource returns the same object to every caller instead of
+    cache_data's default deep copy on each cache hit.
+
+    standardize_columns can drop zero-variance or all-missing columns, so
+    the returned variable list may be shorter than rebuild_transformed_matrix's
+    own - observation_keys is unaffected either way, since standardisation
+    only ever drops columns, never rows.
+    """
+    transformed, variables, observation_keys = rebuild_transformed_matrix(
+        domains,
+        exclude_aggregates=exclude_aggregates,
+        min_variable_coverage=min_variable_coverage,
+        transform=transform,
+        method=method,
+        winsorize=winsorize,
+        year_from=year_from,
+        year_to=year_to,
+        area_codes=area_codes,
+        flag_filter=flag_filter,
+    )
+    standardized, kept_variables = standardize_columns(transformed, variables)
+    return standardized, kept_variables, observation_keys
 
 
 def _pair_row_mask(
@@ -65,6 +136,11 @@ def rebuild_pair_series(
     exclude_aggregates: bool,
     transform: str,
     method: str,
+    winsorize: float = 0.0,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: list[str] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
 ) -> tuple[np.ndarray, np.ndarray, list[ObservationKey]]:
     """Rebuild just the two selected variables' transformed series - not the
     whole domain's wide matrix - to plot a leaderboard pair's scatter.
@@ -72,16 +148,22 @@ def rebuild_pair_series(
     This yields r and n identical to rebuild_transformed_matrix (proven in
     tests/test_scatter_provenance.py) at a fraction of the cost, because:
 
-    - All six transforms are per-variable (architecture.md §3.1): levels,
-      log, growth, diff, within and rank each depend only on a single
-      variable's own series. `within`'s two-way residual
+    - Every transform is per-variable (architecture.md §3.1): levels, log,
+      growth, diff, logdiff, within, within_log and rank each depend only on
+      a single variable's own series. `within`'s two-way residual
       x_it - mean_i - mean_t + grand_mean uses only that variable's own
-      country- and year-means; growth/diff's previous-year lookup returns a
-      variable's own prior value or NaN, unaffected by which other variables
-      share the observation index. Extra rows a full-domain matrix would
-      carry (observation keys where only some third variable has data) are
-      NaN for both of these two columns and drop out of the pairwise-complete
-      scatter, so they can't change the result.
+      country- and year-means; growth/diff/logdiff's previous-year lookup
+      returns a variable's own prior value or NaN, unaffected by which other
+      variables share the observation index. Extra rows a full-domain matrix
+      would carry (observation keys where only some third variable has data)
+      are NaN for both of these two columns and drop out of the
+      pairwise-complete scatter, so they can't change the result.
+    - Winsorisation (review item A2) is also per-column: `winsorize_columns`
+      computes each column's clipping bounds from that column's own
+      non-missing values via `np.nanquantile`, so the extra NaN rows a
+      full-domain matrix carries (as above) cannot shift the bounds, and the
+      extra columns a full-domain matrix carries are clipped independently
+      and never touch these two.
     - Pearson r is invariant to the global per-column standardisation the
       store applies (architecture.md §4.2), and a pair's r/n depend only on
       the two columns' shared support.
@@ -90,7 +172,12 @@ def rebuild_pair_series(
     variable-selection filter, and any pair already in the correlation store
     passed it at build time. It only ever drops whole variables, never alters
     a surviving one's series, so omitting it here cannot change this pair's
-    values (asserted in the same test).
+    values (asserted in the same test). year_from/year_to/area_codes (review
+    item B4) are different: unlike coverage, a scope narrows *which cells*
+    a surviving variable's own series carries, so - like exclude_aggregates
+    and winsorize - they must be reapplied here to reproduce a stored row
+    exactly. flag_filter (review item A1) is the same kind of cell-level
+    narrowing, so it must be reapplied here too.
 
     Raises ValueError (via list.index) if either variable is absent after
     aggregate exclusion - e.g. a variable that only ever appears in
@@ -100,10 +187,14 @@ def rebuild_pair_series(
     raw = load_raw_multi(domains)
     if exclude_aggregates:
         raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
+    raw = filter_by_area_codes(raw, area_codes)
+    raw = filter_by_year_range(raw, year_from, year_to)
+    raw = filter_by_flag(raw, flag_filter)
 
     raw = raw.loc[_pair_row_mask(raw, variable_a, variable_b)]
     wide = build_wide_matrix(raw)
     transformed = apply_transform(wide.values, wide.observation_keys, transform)
+    transformed = winsorize_columns(transformed, winsorize)
     if method == "spearman":
         transformed = rank_transform(transformed)
 

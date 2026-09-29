@@ -5,11 +5,16 @@ import pandas as pd
 
 from faostat_corr.app.plotting import (
     cap_variables_for_heatmap,
+    country_correlation_histogram,
+    exact_spearman,
     heatmap_chart,
     heatmap_dataframe,
+    indexed_time_series,
     recompute_r_n,
+    residual_highlighted_scatter,
     scatter_dataframe,
 )
+from faostat_corr.transform.transforms import rank_transform
 
 
 def test_recompute_r_n_matches_perfect_linear_relationship():
@@ -40,6 +45,134 @@ def test_recompute_r_n_agrees_with_scatter_dataframe_dropping_missing_rows():
 
     assert n == 3  # the row with a missing x value is dropped
     assert abs(r - 1.0) < 1e-9
+
+
+# --- exact_spearman (review item C) -----------------------------------
+
+
+def test_exact_spearman_matches_perfect_monotonic_relationship():
+    df = pd.DataFrame({"x": [1.0, 2.0, 3.0, 4.0], "y": [10.0, 100.0, 1000.0, 10000.0]})
+
+    r = exact_spearman(df)
+
+    assert abs(r - 1.0) < 1e-9
+
+
+def test_exact_spearman_averages_tied_ranks():
+    # x has a tie (two 2.0s); Spearman ties are broken by average rank
+    # (matching transform.transforms.rank_transform's own tie handling),
+    # not an arbitrary ordering.
+    df = pd.DataFrame({"x": [1.0, 2.0, 2.0, 3.0], "y": [1.0, 2.0, 3.0, 4.0]})
+
+    r = exact_spearman(df)
+
+    expected = pd.Series([1.0, 2.5, 2.5, 4.0]).corr(pd.Series([1.0, 2.0, 3.0, 4.0]))
+    assert abs(r - expected) < 1e-9
+
+
+def test_exact_spearman_handles_fewer_than_two_points():
+    df = pd.DataFrame({"x": [1.0], "y": [2.0]})
+
+    assert np.isnan(exact_spearman(df))
+
+
+def test_exact_spearman_diverges_from_whole_column_rank_approximation_on_a_skewed_overlap():
+    """The fast approximation the top-K build and one-vs-all ranking both use
+    (rank_transform.rank_transform, ranking a whole column before slicing to
+    a pair's overlap) and exact_spearman (ranking only within the overlap)
+    agree when the overlap is close to each variable's full extent, but can
+    diverge when it's a small, irregular subset - the whole point of
+    offering both. This locks in a concrete, reproducible case where they
+    do, rather than only asserting they *can* differ in the abstract."""
+    rng = np.random.default_rng(2)
+    n_a = 30
+    a = rng.normal(size=n_a).astype(np.float32)
+    b = np.full(n_a, np.nan, dtype=np.float32)
+
+    # B is present only at an irregular, non-contiguous subset of A's index
+    # positions - not simply A's highest or lowest block, which (per a
+    # ranking's own order-preservation) would leave the two approaches
+    # agreeing regardless.
+    shared_idx = [1, 3, 4, 8, 9, 14, 15, 16, 22, 27]
+    b_vals = rng.normal(size=len(shared_idx)).astype(np.float32)
+    for position, idx in enumerate(shared_idx):
+        b[idx] = b_vals[position]
+
+    observation_keys = [("X", 2000 + i) for i in range(n_a)]
+    matrix = np.stack([a, b], axis=1)
+
+    ranked = rank_transform(matrix)
+    approx_scatter = scatter_dataframe(ranked[:, 0], ranked[:, 1], observation_keys)
+    approx_r, approx_n = recompute_r_n(approx_scatter)
+
+    raw_scatter = scatter_dataframe(a, b, observation_keys)
+    exact_r = exact_spearman(raw_scatter)
+
+    assert approx_n == len(shared_idx)
+    # Both are genuine, finite correlations - this isn't a vacuous NaN
+    # comparison - and they measurably disagree.
+    assert not np.isnan(approx_r) and not np.isnan(exact_r)
+    assert abs(approx_r - exact_r) > 0.01
+
+
+# --- indexed_time_series (review item B2) ----------------------------------
+
+
+def test_indexed_time_series_bases_both_series_to_100_at_first_shared_year():
+    observation_keys = [("A", 2000), ("A", 2001), ("A", 2002), ("B", 2000), ("B", 2001)]
+    values_a = np.array([50.0, 100.0, 150.0, 999.0, 999.0], dtype=np.float32)
+    values_b = np.array([10.0, 20.0, 5.0, 1.0, 2.0], dtype=np.float32)
+
+    df = indexed_time_series(values_a, values_b, observation_keys, area="A")
+
+    assert list(df["year"]) == [2000, 2001, 2002]
+    # Both series read 100 at their own first (2000) value, then track the
+    # ratio to that base - not to each other's scale.
+    np.testing.assert_allclose(df["a_index"], [100.0, 200.0, 300.0])
+    np.testing.assert_allclose(df["b_index"], [100.0, 200.0, 50.0])
+
+
+def test_indexed_time_series_only_includes_the_selected_area():
+    observation_keys = [("A", 2000), ("B", 2000), ("B", 2001)]
+    values_a = np.array([10.0, 20.0, 40.0], dtype=np.float32)
+    values_b = np.array([5.0, 2.0, 4.0], dtype=np.float32)
+
+    df = indexed_time_series(values_a, values_b, observation_keys, area="B")
+
+    assert list(df["year"]) == [2000, 2001]
+    np.testing.assert_allclose(df["a_index"], [100.0, 200.0])
+
+
+def test_indexed_time_series_drops_years_where_either_series_is_missing():
+    observation_keys = [("A", 2000), ("A", 2001), ("A", 2002)]
+    values_a = np.array([10.0, np.nan, 30.0], dtype=np.float32)
+    values_b = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+
+    df = indexed_time_series(values_a, values_b, observation_keys, area="A")
+
+    assert list(df["year"]) == [2000, 2002]
+
+
+def test_indexed_time_series_handles_a_zero_base_without_raising():
+    observation_keys = [("A", 2000), ("A", 2001)]
+    values_a = np.array([0.0, 5.0], dtype=np.float32)
+    values_b = np.array([10.0, 20.0], dtype=np.float32)
+
+    df = indexed_time_series(values_a, values_b, observation_keys, area="A")
+
+    assert np.isnan(df["a_index"]).all()
+    np.testing.assert_allclose(df["b_index"], [100.0, 200.0])
+
+
+def test_indexed_time_series_returns_empty_frame_for_an_unknown_area():
+    observation_keys = [("A", 2000)]
+    values_a = np.array([10.0], dtype=np.float32)
+    values_b = np.array([1.0], dtype=np.float32)
+
+    df = indexed_time_series(values_a, values_b, observation_keys, area="Z")
+
+    assert df.empty
+    assert list(df.columns) == ["year", "a_index", "b_index"]
 
 
 def test_cap_variables_for_heatmap_returns_unchanged_when_within_cap():
@@ -101,3 +234,38 @@ def test_heatmap_chart_pins_colour_scale_to_full_correlation_range():
     assert color_scale["domain"] == [-1, 1]
     assert color_scale["domainMid"] == 0
     assert color_scale["scheme"] == "redblue"
+
+
+def test_residual_highlighted_scatter_adds_a_second_layer_for_flagged_points():
+    scatter = pd.DataFrame(
+        {"area": ["A", "B", "C"], "year": [2000, 2001, 2002], "x": [1.0, 2.0, 3.0], "y": [2.0, 4.0, 60.0]}
+    )
+    flagged = pd.DataFrame({"area": ["C"], "year": [2002]})
+
+    chart = residual_highlighted_scatter(scatter, flagged)
+    spec = chart.to_dict()
+
+    assert len(spec["layer"]) == 2
+    highlight_dataset_name = spec["layer"][1]["data"]["name"]
+    highlight_data = spec["datasets"][highlight_dataset_name]
+    assert len(highlight_data) == 1
+    assert highlight_data[0]["area"] == "C"
+
+
+def test_residual_highlighted_scatter_is_a_single_layer_when_nothing_flagged():
+    scatter = pd.DataFrame({"area": ["A"], "year": [2000], "x": [1.0], "y": [2.0]})
+    flagged = pd.DataFrame(columns=["area", "year"])
+
+    chart = residual_highlighted_scatter(scatter, flagged)
+    spec = chart.to_dict()
+
+    assert "layer" not in spec
+
+
+def test_country_correlation_histogram_bins_the_r_values():
+    per_country_r = np.array([0.1, 0.5, 0.9, -0.3])
+    chart = country_correlation_histogram(per_country_r).to_dict()
+
+    assert chart["encoding"]["x"]["field"] == "r"
+    assert chart["encoding"]["x"]["bin"]["maxbins"] == 20
+    assert chart["encoding"]["y"]["aggregate"] == "count"

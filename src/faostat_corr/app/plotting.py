@@ -46,12 +46,130 @@ def recompute_r_n(scatter: pd.DataFrame) -> tuple[float, int]:
     points. Used to verify that a stored leaderboard r/n actually matches
     the points about to be shown, rather than trusting the stored value
     blindly - a pure pandas computation, independent of the engine's masked
-    matrix algebra, so it can't share a bug with what it's checking."""
+    matrix algebra, so it can't share a bug with what it's checking.
+
+    Note: `Series.corr` defaults to Pearson without needing SciPy, but its
+    `method="spearman"` option imports `scipy.stats.spearmanr` internally
+    and raises ModuleNotFoundError without it (confirmed against this
+    project's dependencies, which do not include SciPy) - exact_spearman
+    below computes Spearman by ranking first and calling plain (Pearson)
+    .corr() on the ranks instead, for exactly this reason.
+    """
     n = len(scatter)
     if n < 2:
         return float("nan"), n
     r = scatter["x"].corr(scatter["y"])
     return float(r), n
+
+
+def exact_spearman(scatter: pd.DataFrame) -> float:
+    """Exact Spearman correlation on a scatter_dataframe's plotted points -
+    each column ranked *only* over this pair's own shared overlap - as a
+    check against the fast approximation the top-K build and one-vs-all
+    ranking both use at scale (review item C): they rank each variable's
+    whole column once (transform.transforms.rank_transform) before slicing
+    to whichever pair is being read, so a variable's rank at a given row
+    reflects its position among *all* of its own observations, not just
+    those it shares with this specific partner. The two agree closely when
+    a pair's overlap is close to each variable's full extent, and can
+    diverge when the overlap is a small, skewed slice of either one -
+    exactly the gap this makes visible for a selected pair.
+
+    Ranked with pandas' own `.rank()` (average ranks for ties, matching
+    rank_transform) and correlated with plain (Pearson) `.corr()`, rather
+    than `Series.corr(method="spearman")`, which imports SciPy internally -
+    see recompute_r_n's docstring.
+    """
+    if len(scatter) < 2:
+        return float("nan")
+    ranked_x = scatter["x"].rank(method="average")
+    ranked_y = scatter["y"].rank(method="average")
+    return float(ranked_x.corr(ranked_y))
+
+
+def indexed_time_series(
+    values_a: np.ndarray,
+    values_b: np.ndarray,
+    observation_keys: list[tuple[str, int]],
+    area: str,
+) -> pd.DataFrame:
+    """Tidy (year, a_index, b_index) frame for one country, each series
+    indexed to 100 at that country's first year where both are present
+    (review item B2). A target and a candidate predictor are rarely on
+    comparable scales (tonnes against hectares, e.g.), so plotting their raw
+    levels on one axis makes the smaller series look flat; indexing both to
+    a common base year lets their co-movement be compared directly on one
+    chart, without a dual y-axis st.line_chart cannot draw anyway.
+
+    Callers should pass values_a/values_b from rebuild.rebuild_pair_series
+    called with transform="levels" specifically - this shows the country
+    what actually happened to each variable, not whichever transform the
+    page's correlation is currently computed under.
+    """
+    df = pd.DataFrame(
+        {
+            "area": [k[0] for k in observation_keys],
+            "year": [k[1] for k in observation_keys],
+            "a": values_a,
+            "b": values_b,
+        }
+    )
+    df = df.loc[df["area"] == area].dropna(subset=["a", "b"]).sort_values("year")
+    if df.empty:
+        return pd.DataFrame(columns=["year", "a_index", "b_index"])
+
+    base_a = df["a"].iloc[0]
+    base_b = df["b"].iloc[0]
+    df = df.copy()
+    df["a_index"] = df["a"] / base_a * 100.0 if base_a != 0 else np.nan
+    df["b_index"] = df["b"] / base_b * 100.0 if base_b != 0 else np.nan
+    return df[["year", "a_index", "b_index"]].reset_index(drop=True)
+
+
+def residual_highlighted_scatter(scatter: pd.DataFrame, flagged: pd.DataFrame) -> alt.Chart:
+    """A `scatter_dataframe` scatter with the (area, year) cells named in
+    `flagged` (`engine.residuals.compute_residuals`'s own output) drawn in a
+    larger, contrasting colour on top - the "highlight them on the scatter"
+    half of review item B5. `flagged` may be empty (nothing to highlight,
+    e.g. the pair has too few points to fit against); the base layer is
+    drawn regardless, matching plain `st.scatter_chart`'s look when there is
+    nothing to add."""
+    base = (
+        alt.Chart(scatter)
+        .mark_circle(size=40, opacity=0.5, color="steelblue")
+        .encode(x=alt.X("x:Q"), y=alt.Y("y:Q"), tooltip=["area", "year", "x", "y"])
+    )
+    if flagged.empty:
+        return base
+    flagged_keys = set(zip(flagged["area"], flagged["year"]))
+    is_flagged = [
+        (area, year) in flagged_keys for area, year in zip(scatter["area"], scatter["year"])
+    ]
+    highlight_df = scatter.loc[is_flagged]
+    if highlight_df.empty:
+        return base
+    highlight = (
+        alt.Chart(highlight_df)
+        .mark_circle(size=120, color="crimson")
+        .encode(x=alt.X("x:Q"), y=alt.Y("y:Q"), tooltip=["area", "year", "x", "y"])
+    )
+    return base + highlight
+
+
+def country_correlation_histogram(per_country_r: np.ndarray) -> alt.Chart:
+    """A small histogram of one pair's per-country correlations (review
+    item A6, `engine.country_spread.per_country_correlations`'s own
+    output) - the detail-panel counterpart to the median/IQR/same-sign
+    columns shown in the ranked table, for a quick visual read of how
+    spread out (or not) the relationship is across countries."""
+    return (
+        alt.Chart(pd.DataFrame({"r": per_country_r}))
+        .mark_bar()
+        .encode(
+            x=alt.X("r:Q", bin=alt.Bin(maxbins=20), title="Per-country r"),
+            y=alt.Y("count()", title="Countries"),
+        )
+    )
 
 
 def cap_variables_for_heatmap(

@@ -7,6 +7,7 @@ from faostat_corr.storage.correlation_store import (
     clear_config,
     compute_config_hash,
     correlates_of,
+    export_store_to_parquet,
     has_config,
     leaderboard,
     list_configs,
@@ -69,6 +70,20 @@ def test_open_store_migrates_legacy_table_missing_provenance_columns(tmp_path):
     assert len(rows) == 1
     assert rows.iloc[0]["exclude_aggregates"] is None or pd.isna(rows.iloc[0]["exclude_aggregates"])
     assert pd.isna(rows.iloc[0]["min_variable_coverage"])
+    # v0.2.0/v0.3.0 additions (review items A2/A4/C/B6): a legacy row was
+    # never winsorized, never classified, and has no build metadata at all -
+    # NULL throughout, same treatment as the original two provenance
+    # columns, rather than a guessed default.
+    for column in (
+        "winsorize", "relationship", "data_vintage", "package_version", "built_at", "mechanical",
+    ):
+        assert pd.isna(rows.iloc[0][column])
+
+    # A legacy store must also still support list_configs (architecture.md
+    # §6.4's config picker) despite the missing columns.
+    configs = list_configs(conn)
+    assert len(configs) == 1
+    assert configs.iloc[0]["config_hash"] == "legacyhash"
 
     write_topk_block(
         conn,
@@ -78,12 +93,24 @@ def test_open_store_migrates_legacy_table_missing_provenance_columns(tmp_path):
         config_hash="freshhash",
         exclude_aggregates=False,
         min_variable_coverage=0.25,
+        winsorize=0.01,
+        data_vintage='{"QCL": "2026-01-01T00:00:00+00:00"}',
+        package_version="0.2.0",
+        built_at="2026-01-01T00:00:00+00:00",
+        mechanical="exclude",
     )
     fresh_rows = conn.execute(
         "SELECT * FROM correlations WHERE config_hash = 'freshhash'"
     ).fetchdf()
     assert (fresh_rows["exclude_aggregates"] == False).all()  # noqa: E712
     assert (fresh_rows["min_variable_coverage"] == 0.25).all()
+    assert (fresh_rows["winsorize"] == 0.01).all()
+    assert (fresh_rows["relationship"] == "none").all()
+    assert (fresh_rows["package_version"] == "0.2.0").all()
+    assert (fresh_rows["mechanical"] == "exclude").all()
+
+    # The now-two-config store (one legacy, one fresh) still lists both.
+    assert set(list_configs(conn)["config_hash"]) == {"legacyhash", "freshhash"}
 
 
 def test_correlates_of_filters_by_variable_domain_and_min_overlap(tmp_path):
@@ -227,6 +254,27 @@ def test_list_configs_reports_each_build_once(tmp_path):
     assert (configs["rows"] == 1).all()
 
 
+def test_list_configs_reports_mechanical_setting(tmp_path):
+    """review item B6, v0.3.0: mechanical ("exclude"/"tag") is part of
+    compute_config_hash but wasn't itself a stored column before this - so
+    an export naming only the config_hash couldn't say which mode a build
+    used without re-hashing every combination. list_configs must surface it
+    like every other build setting."""
+    conn = open_store(tmp_path / "corr.duckdb")
+    write_topk_block(
+        conn,
+        _sample_block(),
+        method="pearson",
+        transform="growth",
+        config_hash="taghash",
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        mechanical="tag",
+    )
+    configs = list_configs(conn)
+    assert configs.iloc[0]["mechanical"] == "tag"
+
+
 def test_has_config_and_clear_config_round_trip(tmp_path):
     conn = open_store(tmp_path / "corr.duckdb")
     config_hash = compute_config_hash(
@@ -288,6 +336,124 @@ def test_compute_config_hash_is_stable_and_order_independent_for_domains():
     assert hash_a != hash_c
 
 
+def test_compute_config_hash_distinguishes_scope_settings():
+    """review item B4, v0.4.0: two builds differing only in year_from/
+    year_to/area_codes must not collide on the same config_hash - each is a
+    genuinely different (area, year) support."""
+    base = dict(
+        domains=["QCL"],
+        transform="growth",
+        method="pearson",
+        min_overlap=30,
+        min_variable_coverage=0.0,
+        exclude_aggregates=True,
+        top_k=50,
+    )
+    baseline_hash = compute_config_hash(**base)
+    different_year_from = compute_config_hash(**base, year_from=2000)
+    different_year_to = compute_config_hash(**base, year_to=2020)
+    different_areas = compute_config_hash(**base, area_codes=["2", "3"])
+
+    assert baseline_hash != different_year_from
+    assert baseline_hash != different_year_to
+    assert baseline_hash != different_areas
+    assert len({baseline_hash, different_year_from, different_year_to, different_areas}) == 4
+
+
+def test_compute_config_hash_area_codes_order_independent():
+    base = dict(
+        domains=["QCL"],
+        transform="growth",
+        method="pearson",
+        min_overlap=30,
+        min_variable_coverage=0.0,
+        exclude_aggregates=True,
+        top_k=50,
+    )
+    assert compute_config_hash(**base, area_codes=["3", "2"]) == compute_config_hash(
+        **base, area_codes=["2", "3"]
+    )
+
+
+def test_write_topk_block_stores_year_and_area_scope(tmp_path):
+    conn = open_store(tmp_path / "corr.duckdb")
+    write_topk_block(
+        conn,
+        _sample_block(),
+        method="pearson",
+        transform="growth",
+        config_hash="scopedhash",
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        year_from=2000,
+        year_to=2020,
+        area_codes=["3", "2"],
+    )
+    rows = conn.execute("SELECT * FROM correlations").fetchdf()
+    assert (rows["year_from"] == 2000).all()
+    assert (rows["year_to"] == 2020).all()
+    assert (rows["area_scope"] == "2,3").all()  # sorted, comma-joined
+
+    configs = list_configs(conn)
+    assert configs.iloc[0]["year_from"] == 2000
+    assert configs.iloc[0]["area_scope"] == "2,3"
+
+
+def test_write_topk_block_leaves_scope_columns_null_when_unset(tmp_path):
+    conn = open_store(tmp_path / "corr.duckdb")
+    write_topk_block(
+        conn,
+        _sample_block(),
+        method="pearson",
+        transform="growth",
+        config_hash="unscopedhash",
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+    )
+    rows = conn.execute("SELECT * FROM correlations").fetchdf()
+    assert rows["year_from"].isna().all()
+    assert rows["year_to"].isna().all()
+    assert rows["area_scope"].isna().all()
+    assert rows["flag_filter"].isna().all()
+
+
+def test_compute_config_hash_distinguishes_flag_filter():
+    """review item A1, v0.5.0: two builds differing only in flag_filter must
+    not collide on the same config_hash, the same reasoning as
+    test_compute_config_hash_distinguishes_scope_settings."""
+    base = dict(
+        domains=["QCL"],
+        transform="growth",
+        method="pearson",
+        min_overlap=30,
+        min_variable_coverage=0.0,
+        exclude_aggregates=True,
+        top_k=50,
+    )
+    assert compute_config_hash(**base, flag_filter="all") != compute_config_hash(
+        **base, flag_filter="official_only"
+    )
+
+
+def test_write_topk_block_stores_flag_filter(tmp_path):
+    conn = open_store(tmp_path / "corr.duckdb")
+    write_topk_block(
+        conn,
+        _sample_block(),
+        method="pearson",
+        transform="growth",
+        config_hash="flaghash",
+        exclude_aggregates=True,
+        min_variable_coverage=0.0,
+        flag_filter="official_only",
+    )
+    rows = conn.execute("SELECT * FROM correlations").fetchdf()
+    assert (rows["flag_filter"] == "official_only").all()
+
+    configs = list_configs(conn)
+    assert configs.iloc[0]["flag_filter"] == "official_only"
+
+
 def test_compute_config_hash_distinguishes_aggregate_and_coverage_settings():
     """Milestone 5 audit (architecture.md §6.4): two builds differing only in
     exclude_aggregates, or only in min_variable_coverage, must not collide on
@@ -311,3 +477,44 @@ def test_compute_config_hash_distinguishes_aggregate_and_coverage_settings():
     assert baseline_hash != different_aggregates_hash
     assert baseline_hash != different_coverage_hash
     assert different_aggregates_hash != different_coverage_hash
+
+
+# --- export_store_to_parquet (review item B7) -------------------------------
+
+
+def test_export_store_to_parquet_writes_all_rows_by_default(tmp_path):
+    conn = _store_with_two_configs(tmp_path)
+    out_path = tmp_path / "export" / "store.parquet"
+
+    count = export_store_to_parquet(conn, out_path)
+
+    assert count == 2
+    assert out_path.exists()
+    exported = pd.read_parquet(out_path)
+    assert len(exported) == 2
+    assert set(exported["config_hash"]) == {"aggincluded", "aggexcluded"}
+
+
+def test_export_store_to_parquet_filters_by_config_hash(tmp_path):
+    conn = _store_with_two_configs(tmp_path)
+    out_path = tmp_path / "store.parquet"
+
+    count = export_store_to_parquet(conn, out_path, config_hash="aggexcluded")
+
+    assert count == 1
+    exported = pd.read_parquet(out_path)
+    assert list(exported["config_hash"]) == ["aggexcluded"]
+    assert exported.iloc[0]["n"] == 10581
+
+
+def test_export_store_to_parquet_creates_missing_parent_directories(tmp_path):
+    conn = open_store(tmp_path / "corr.duckdb")
+    write_topk_block(
+        conn, _sample_block(), method="pearson", transform="growth", config_hash="h1",
+        exclude_aggregates=True, min_variable_coverage=0.0,
+    )
+    out_path = tmp_path / "a" / "b" / "c" / "store.parquet"
+
+    export_store_to_parquet(conn, out_path)
+
+    assert out_path.exists()
