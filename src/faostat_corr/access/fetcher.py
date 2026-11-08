@@ -374,7 +374,9 @@ def _fetch_domain_bulk(domain_code: str) -> pd.DataFrame:
     already contains only real/leaf items, unlike the API's item codelist),
     so no '>'-suffix exclusion is needed on this path. The duplicate-row
     check still runs on the result regardless, rather than assuming a flat
-    file can't repeat rows.
+    file can't repeat rows. Files with other layouts (WCAD's census years,
+    Indicator instead of Element, bilateral and survey tables) go through
+    `_normalize_bulk_layout`; see the notes above it.
 
     This needs no FAOSTAT credentials at all: the bulk index and the zip
     download were both confirmed to work unauthenticated, which is what
@@ -394,17 +396,19 @@ def _fetch_domain_bulk(domain_code: str) -> pd.DataFrame:
                 f"{domain_code!r} (files present: {archive.namelist()})."
             )
         with archive.open(data_files[0]) as f:
+            header = pd.read_csv(f, encoding="latin1", nrows=0).columns
+        # Fail on an unsupported layout before parsing a possibly large file.
+        _check_bulk_layout_supported(header, domain_code)
+        with archive.open(data_files[0]) as f:
+            # Every column but Value as text: code columns keep leading zeros
+            # and FAOSTAT's string codes ("FG0", "LCU"), whatever the layout.
             df = pd.read_csv(
                 f,
                 encoding="latin1",
-                dtype={
-                    "Area Code": str,
-                    "Item Code": str,
-                    "Element Code": str,
-                    "Year Code": str,
-                },
+                dtype={c: str for c in header if c != "Value"},
             )
 
+    df = _normalize_bulk_layout(df, domain_code)
     df["Domain Code"] = domain_code
     df["Domain"] = domain_label
     df["Value"] = pd.to_numeric(df["Value"], errors="coerce")
@@ -418,3 +422,245 @@ def _fetch_domain_bulk(domain_code: str) -> pd.DataFrame:
         "Bulk download for domain %s: %d rows from %s", domain_code, len(df), file_location
     )
     return df
+
+
+# --- Bulk CSV layouts -------------------------------------------------------
+#
+# Most FAOSTAT bulk files use the standard layout described in
+# `_fetch_domain_bulk` (Area / Element / Item / Year). Checked live on
+# 2026-11-08 against the bulk index, 20 domains differ. The helpers below map
+# the ones that are still a country-year panel onto RAW_COLUMNS and reject
+# the others with a message saying why:
+#
+# - WCAD (World Census of Agriculture) has "Census Year" ("2002/03") and
+#   "Census Year Code" ("200203") instead of Year, plus a "WCA Round" column.
+#   The census year's first four digits become Year (a census run over an
+#   agricultural year is dated by the year it started); Year Code keeps the
+#   census year code. WCA Round is dropped: it is the ten-year programme
+#   round the census belongs to, so it follows from the census year and adds
+#   no dimension of its own. Keeping it in the variable would split each
+#   variable by round, leaving every country one observation per variable.
+#   The duplicate-key check below confirms this on the real file.
+# - FA (food aid) names the area "Recipient Country"; it is used as the area.
+# - Domains without Element and/or Item but with other dimension columns
+#   (Indicator, Months, Source, Sex, Food Group, Currency, ...): Indicator
+#   takes the Element role when there is no Element, and every remaining
+#   dimension is folded into a composite Item, codes joined by "|" and labels
+#   by " | ". Every value keeps its own (area, year, variable) key; nothing
+#   is averaged together. Examples: TCLI -> Element = Indicator, Item = Item;
+#   ET -> Item = Months; PE -> Item = Currency | Months; OEA -> Item =
+#   Indicator | Source | Sex.
+# - Domains that have Area, Year, Element and Item *and* another dimension
+#   (CP, PP: Months; GCE, GF, GI, GLE, GN, GT, GV: Source; CAHD: Release;
+#   SXS: Sex, Age group, ...) keep the standard mapping, matching the API
+#   path: the extra column is not part of the variable, and a warning says
+#   it gets averaged over.
+# - Bilateral tables (TM, RFM, FT: Reporter/Partner; EA: Donor/Recipient)
+#   and survey tables (FDIQ, HCES, HS, MDDW, RLIS: indexed by Survey, with no
+#   area or year column) are not country-year panels and raise
+#   UnsupportedBulkLayoutError.
+
+# Column pairs (code, label) that hold the area, in order of preference.
+_AREA_COLUMNS = (
+    ("Area Code", "Area"),
+    ("Recipient Country Code", "Recipient Country"),
+)
+
+# Column pairs (code, label) that hold the year, in order of preference.
+_YEAR_COLUMNS = (
+    ("Year Code", "Year"),
+    ("Census Year Code", "Census Year"),
+)
+
+# Columns dropped on purpose (see the WCAD note above).
+_DROPPED_DIMENSION_COLUMNS = frozenset({"WCA Round code", "WCA Round"})
+
+# Code columns whose label column isn't simply the name minus " Code".
+_LABEL_COLUMN_OVERRIDES = {"ISO Currency Code": "Currency"}
+
+_BILATERAL_PREFIXES = ("Reporter Countr", "Partner Countr", "Donor")
+
+# Placeholders for a layout with no column at all for the role.
+_CONSTANT_ELEMENT = ("0", "Value")
+_CONSTANT_ITEM = ("0", "All")
+
+
+class UnsupportedBulkLayoutError(ValueError):
+    """Raised when a domain's bulk CSV is not a country-year panel (a
+    bilateral or survey table, or one missing an area or year column), so it
+    can't be mapped onto RAW_COLUMNS without inventing data."""
+
+
+def _check_bulk_layout_supported(columns, domain_code: str) -> None:
+    """Raise UnsupportedBulkLayoutError naming the domain and the reason if
+    `columns` (a bulk CSV header) is not a country-year panel."""
+    columns = list(columns)
+    present = set(columns)
+
+    bilateral = [c for c in columns if c.startswith(_BILATERAL_PREFIXES)]
+    if bilateral:
+        raise UnsupportedBulkLayoutError(
+            f"Domain {domain_code!r} is a bilateral table (columns {bilateral}): each "
+            "value belongs to a pair of countries (reporter/partner or donor/recipient), "
+            "not to one area, so it isn't a country-year panel and can't be correlated "
+            "here."
+        )
+
+    if not any(code in present for code, _ in _AREA_COLUMNS):
+        if "Survey Code" in present:
+            raise UnsupportedBulkLayoutError(
+                f"Domain {domain_code!r} is a survey table: rows are indexed by survey "
+                "(e.g. 'Brazil - 2008-2009') with no Area or Year column, so it isn't "
+                "a country-year panel and can't be correlated here."
+            )
+        raise UnsupportedBulkLayoutError(
+            f"Domain {domain_code!r} has no area column (expected one of "
+            f"{[code for code, _ in _AREA_COLUMNS]}; columns present: {columns}), so it "
+            "isn't a country-year panel."
+        )
+
+    if not any(label in present for _, label in _YEAR_COLUMNS):
+        raise UnsupportedBulkLayoutError(
+            f"Domain {domain_code!r} has no year column (expected one of "
+            f"{[label for _, label in _YEAR_COLUMNS]}; columns present: {columns}), so "
+            "it isn't a country-year panel."
+        )
+
+    for col in ("Value", "Flag"):
+        if col not in present:
+            raise UnsupportedBulkLayoutError(
+                f"Domain {domain_code!r} has no {col!r} column in its bulk file "
+                f"(columns present: {columns})."
+            )
+
+
+def _dimension_columns(columns, area_code: str, year_code: str) -> list[tuple[str, str]]:
+    """(code column, label column) for every dimension other than area and
+    year, in file order. A dimension is a "<X> Code" column; alternative
+    codings such as "Area Code (M49)" or "Item Code (CPC)" are skipped. A
+    code column without a matching label column is its own label."""
+    present = set(columns)
+    dims = []
+    for col in columns:
+        if col in (area_code, year_code) or col in _DROPPED_DIMENSION_COLUMNS:
+            continue
+        if not col.endswith(" Code"):
+            continue
+        label = _LABEL_COLUMN_OVERRIDES.get(col, col[: -len(" Code")])
+        dims.append((col, label if label in present else col))
+    return dims
+
+
+def _normalize_bulk_layout(df: pd.DataFrame, domain_code: str) -> pd.DataFrame:
+    """Map a bulk CSV of any supported layout onto the standard Area / Year /
+    Element / Item columns (see the notes above). The standard layout passes
+    through unchanged apart from a blank Unit becoming "". Raises
+    UnsupportedBulkLayoutError for layouts that aren't a country-year panel,
+    and ValueError if a remapped layout would put two values under one
+    (area, year, variable) key."""
+    _check_bulk_layout_supported(df.columns, domain_code)
+    columns = list(df.columns)
+    present = set(columns)
+
+    area_code, area_label = next(p for p in _AREA_COLUMNS if p[0] in present)
+    year_code, year_label = next(p for p in _YEAR_COLUMNS if p[1] in present)
+    dims = _dimension_columns(columns, area_code, year_code)
+    dims_by_code = dict(dims)
+
+    # A blank Unit (TCLI, PE) would otherwise make the registry label NaN.
+    unit = df["Unit"].fillna("") if "Unit" in present else pd.Series("", index=df.index)
+
+    if (
+        area_code == "Area Code"
+        and year_label == "Year"
+        and "Element Code" in dims_by_code
+        and "Item Code" in dims_by_code
+    ):
+        extra = [code for code, _ in dims if code not in ("Element Code", "Item Code")]
+        if extra:
+            # Kept as before, and as the API path does: these columns are
+            # not part of the variable, so build_wide_matrix averages over
+            # them. Changing that would change existing variable ids.
+            logger.warning(
+                "Domain %s has dimension column(s) %s beyond Element and Item; they are "
+                "not part of the variable, so values that differ only by them are "
+                "averaged together in the correlation matrix.",
+                domain_code,
+                extra,
+            )
+        df["Unit"] = unit
+        return df
+
+    out = pd.DataFrame(index=df.index)
+    out["Area Code"] = df[area_code]
+    out["Area"] = df[area_label] if area_label in present else df[area_code]
+
+    out["Year Code"] = df[year_code] if year_code in present else df[year_label]
+    if year_label == "Year":
+        out["Year"] = df["Year"]
+    else:
+        # "2002/03" -> "2002": the year the census (agricultural) year started.
+        out["Year"] = df[year_label].astype(str).str.extract(r"^(\d{4})", expand=False)
+
+    if "Element Code" in dims_by_code:
+        element = ("Element Code", dims_by_code["Element Code"])
+    elif "Indicator Code" in dims_by_code:
+        element = ("Indicator Code", dims_by_code["Indicator Code"])
+    else:
+        element = None
+
+    # Item first, then Indicator, then the other dimensions in file order
+    # (sorted() is stable).
+    item_parts = sorted(
+        (d for d in dims if element is None or d[0] != element[0]),
+        key=lambda d: {"Item Code": 0, "Indicator Code": 1}.get(d[0], 2),
+    )
+
+    if element is None:
+        out["Element Code"], out["Element"] = _CONSTANT_ELEMENT
+    else:
+        out["Element Code"] = df[element[0]]
+        out["Element"] = df[element[1]]
+
+    if item_parts:
+        out["Item Code"] = _join_columns(df, [code for code, _ in item_parts], "|")
+        out["Item"] = _join_columns(df, [label for _, label in item_parts], " | ")
+    else:
+        out["Item Code"], out["Item"] = _CONSTANT_ITEM
+
+    out["Unit"] = unit
+    out["Value"] = df["Value"]
+    out["Flag"] = df["Flag"]
+
+    logger.info(
+        "Domain %s has a non-standard bulk layout: area=%r, year=%r, element=%r, item=%r",
+        domain_code,
+        area_code,
+        year_label,
+        element[0] if element else "(constant)",
+        [code for code, _ in item_parts] or "(constant)",
+    )
+    _check_unique_panel_keys(out, domain_code)
+    return out
+
+
+def _join_columns(df: pd.DataFrame, cols: list[str], sep: str) -> pd.Series:
+    joined = df[cols[0]].fillna("").astype(str)
+    for col in cols[1:]:
+        joined = joined + sep + df[col].fillna("").astype(str)
+    return joined.astype(object)
+
+
+def _check_unique_panel_keys(df: pd.DataFrame, domain_code: str) -> None:
+    """A remapped layout must keep one value per (area, year, variable):
+    downstream, build_wide_matrix would average duplicates silently."""
+    key = ["Area Code", "Year", "Element Code", "Item Code"]
+    duplicated = df.duplicated(subset=key, keep=False)
+    if duplicated.any():
+        example = df.loc[duplicated, key].iloc[0].to_dict()
+        raise ValueError(
+            f"Domain {domain_code!r}: mapping its bulk layout onto (area, year, element, "
+            f"item) leaves {int(duplicated.sum())} row(s) sharing a key with another row "
+            f"(e.g. {example}), so a column not mapped to a dimension still tells them "
+            "apart. Refusing to cache rather than average them together."
+        )

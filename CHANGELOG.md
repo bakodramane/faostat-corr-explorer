@@ -6,6 +6,16 @@ All notable changes to this project are recorded here. Versions follow [Semantic
 
 ### Fixed
 
+- **`--source bulk` now handles FAOSTAT bulk files that don't use the Area / Element / Item / Year layout.** Checked against the live bulk index on 2026-11-08, 20 of 69 domains use other columns, and 16 of them failed with a bare `KeyError`, including `WCAD`, the default domain. `access.fetcher._normalize_bulk_layout` now maps each layout onto the standard columns:
+  - **WCAD**: `Census Year` ("2002/03") becomes `Year` (its first four digits, the year the census started); `Year Code` keeps the census year code. `WCA Round` is dropped: it is the ten-year programme round, which follows from the census year, and keeping it would split every variable by round.
+  - **FA**: `Recipient Country` is the area.
+  - **TCLI, AE, AF**: `Indicator` takes the Element role.
+  - **ET, GFDI, OEA, OER, PE, SUA**: every dimension beyond Element (Months, Source, Sex, Food Group, Currency, Institution, ...) is folded into a composite Item, codes joined by `|` and labels by ` | ` (e.g. ET: Item = Months; PE: Item = Currency | Months).
+  - A remapped layout must keep one value per (area, year, variable); otherwise the build refuses to cache rather than letting `build_wide_matrix` average values together. All 11 remapped domains pass this check on the real files.
+  - **TM, RFM, FT, EA** (bilateral: reporter/partner or donor/recipient) and **FDIQ, HCES, HS, MDDW, RLIS** (indexed by survey, no area or year) now fail with `UnsupportedBulkLayoutError`, saying the domain isn't a country-year panel and why. `build` logs the message and moves on to the next domain.
+  - A blank `Unit` is now `""` rather than NaN on the bulk path, so registry labels aren't NaN (TCLI, PE, CP).
+- Domains with the standard columns *plus* another dimension (CP, PP: Months; GCE, GF, GI, GLE, GN, GT, GV: Source; CAHD: Release; SXS: Sex, age group and more) keep their existing mapping, so variable ids don't change and bulk still matches the API path. A warning now says that values differing only by that column are averaged together.
+
 - **`within`/`within_log` no longer depend on other variables in the matrix.** Under pandas 3.x (seen with pandas 3.1.1, numpy 2.5.4), `groupby(...).transform("mean")` on a float32 column returns float64 when the column has no missing values but float32 when it has any; pandas 2.2.3 returned float32 either way. The full-catalogue matrix carries rows that only other variables have (NaN for a given column), so the same column was demeaned at float32 in `rebuild_transformed_matrix` and float64 in `rebuild_pair_series`. Spearman then ranked analytically tied residuals (here, exactly zero) by that different round-off, and the two rebuild paths disagreed (`test_pair_series_matches_full_matrix_path[spearman-False-within]`: 0.9866 vs 0.9815). The alternating-projections loop also stopped only once *every* column converged, so a slow-converging column gave the others extra rounds (a second, pandas-independent cross-column dependency). `_within` now runs in float64 with `np.bincount` group sums and per-column convergence, so each column's residual is bit-identical whatever else the matrix carries; it is also about 1.7x faster on a 12,400 x 700 matrix. Two new tests in `tests/test_transforms.py` pin both properties down.
 
 ### Changed
