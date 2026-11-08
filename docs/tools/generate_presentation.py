@@ -505,7 +505,7 @@ def slide_getting_started(prs):
         slide,
         [
             "Install: pip install -e . in a Python 3.11+ virtual environment.",
-            "No credentials needed to start: faostat-corr build --domain QCL --source bulk.",
+            "No credentials needed to start: faostat-corr build --domain WCAD --source bulk.",
             "A shared team instance is documented in README.md: one shared cache, a scheduled refresh/correlate job, Streamlit on an internal host.",
             "Full detail: docs/FAOSTAT_Correlation_Explorer_User_Guide.docx.",
         ],

@@ -6,6 +6,11 @@ from pathlib import Path
 
 import pandas as pd
 
+# World Census of Agriculture - structural data from agricultural censuses.
+# The default domain for the CLI (when --domain is omitted) and the
+# dashboard's initial domain selection, wherever that domain is cached.
+DEFAULT_DOMAIN = "WCAD"
+
 DATA_DIR = Path("data")
 RAW_DIR = DATA_DIR / "raw"
 REGISTRY_DIR = DATA_DIR / "registry"

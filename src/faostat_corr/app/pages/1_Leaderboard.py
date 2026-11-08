@@ -16,7 +16,7 @@ from faostat_corr.app.export import (
 from faostat_corr.app.plotting import exact_spearman, recompute_r_n, scatter_dataframe
 from faostat_corr.app.rebuild import rebuild_pair_series
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP
-from faostat_corr.storage.cache import domain_manifest_entry, load_raw_multi
+from faostat_corr.storage.cache import DEFAULT_DOMAIN, domain_manifest_entry, load_raw_multi
 from faostat_corr.storage.correlation_store import leaderboard, list_configs, open_store
 from faostat_corr.storage.registry import build_variable_registry
 from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER
@@ -176,7 +176,7 @@ domains = _known_domains()
 if not domains:
     st.info(
         "The correlation store is empty. Run "
-        "`python -m faostat_corr.cli correlate --domain QCL` to populate it."
+        f"`python -m faostat_corr.cli correlate --domain {DEFAULT_DOMAIN}` to populate it."
     )
     st.stop()
 
@@ -184,7 +184,7 @@ configs = _list_configs()
 if configs.empty:
     st.info(
         "The correlation store is empty. Run "
-        "`python -m faostat_corr.cli correlate --domain QCL` to populate it."
+        f"`python -m faostat_corr.cli correlate --domain {DEFAULT_DOMAIN}` to populate it."
     )
     st.stop()
 

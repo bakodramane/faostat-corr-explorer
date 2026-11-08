@@ -9,7 +9,7 @@ import streamlit as st
 streamlit_testing = pytest.importorskip("streamlit.testing.v1")
 AppTest = streamlit_testing.AppTest
 
-from faostat_corr.storage.cache import save_area_registry, save_raw  # noqa: E402
+from faostat_corr.storage.cache import DEFAULT_DOMAIN, save_area_registry, save_raw  # noqa: E402
 from faostat_corr.storage.registry import build_area_registry  # noqa: E402
 
 HOME_PATH = Path(__file__).resolve().parents[1] / "src" / "faostat_corr" / "app" / "Home.py"
@@ -252,7 +252,9 @@ def test_home_page_named_region_scope_narrows_observations(monkeypatch, tmp_path
     assert "2 custom area(s)" in " ".join(c.value for c in at.info)
 
 
-def test_home_page_defaults_to_qcl_when_present_and_renders(monkeypatch, tmp_path):
+def test_home_page_falls_back_to_first_cached_domain_when_default_absent(monkeypatch, tmp_path):
+    """With the default domain (WCAD) not cached, the page still renders,
+    scoped to the first cached domain rather than to nothing."""
     _seed_qcl_only(monkeypatch, tmp_path)
 
     at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
@@ -262,6 +264,26 @@ def test_home_page_defaults_to_qcl_when_present_and_renders(monkeypatch, tmp_pat
     domain_multiselect = next(ms for ms in at.multiselect if "Domains" in ms.label)
     assert domain_multiselect.value == ["QCL"]
     assert "MB in memory" in " ".join(c.value for c in at.caption)
+
+
+def test_home_page_defaults_to_wcad_when_cached(monkeypatch, tmp_path):
+    """The World Census of Agriculture domain is selected by default when it
+    is cached, ahead of any other domain - even one (QCL) that sorts first."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    save_raw("QCL", _qcl_raw(), source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+    wcad_raw = _qcl_raw()
+    wcad_raw["Domain Code"] = DEFAULT_DOMAIN
+    wcad_raw["Domain"] = "World Census of Agriculture"
+    save_raw(DEFAULT_DOMAIN, wcad_raw, source="api")
+    save_area_registry(DEFAULT_DOMAIN, build_area_registry(_area_codes()))
+
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+
+    assert not at.exception
+    domain_multiselect = next(ms for ms in at.multiselect if "Domains" in ms.label)
+    assert domain_multiselect.value == [DEFAULT_DOMAIN]
 
 
 def test_home_page_element_filter_narrows_target_picker(monkeypatch, tmp_path):

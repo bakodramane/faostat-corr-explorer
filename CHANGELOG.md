@@ -2,6 +2,15 @@
 
 All notable changes to this project are recorded here. Versions follow [Semantic Versioning](https://semver.org/); dates are in UTC.
 
+## 0.8.0 - World Census of Agriculture as the default domain
+
+No coefficients change for an existing build: only which domain is used when none is given.
+
+### Changed
+
+- **Default domain is now `WCAD`** (World Census of Agriculture - structural data from agricultural censuses), in place of `QCL`. It applies to `build`, `refresh`, and `correlate` when `--domain` is omitted, and to the dashboard's initial selection on the Explorer and Heatmap pages whenever `WCAD` is cached (otherwise both fall back to the first cached domain, as before). The value lives in one place, `storage.cache.DEFAULT_DOMAIN`. The "no data yet" hints on every page, the README's commands, and the user guide and presentation are updated to match. Examples that describe a specific variable (wheat production in QCL) are unchanged, since they illustrate a variable rather than a default.
+- `WCAD` is the domain code for FAOSTAT's World Census of Agriculture group as understood at the time of writing; it could not be checked against a live FAOSTAT call from this environment. If FAOSTAT uses a different code, change `DEFAULT_DOMAIN` - nothing else needs editing.
+
 ## 0.7.0 - Documentation deliverables
 
 No application code changes in this release - documentation only.
