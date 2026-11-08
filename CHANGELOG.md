@@ -6,7 +6,7 @@ All notable changes to this project are recorded here. Versions follow [Semantic
 
 ### Fixed
 
-- **`--source bulk` now handles FAOSTAT bulk files that don't use the Area / Element / Item / Year layout.** Checked against the live bulk index on 2026-11-08, 20 of 69 domains use other columns, and 16 of them failed with a bare `KeyError`, including `WCAD`, the default domain. `access.fetcher._normalize_bulk_layout` now maps each layout onto the standard columns:
+- **`--source bulk` now handles FAOSTAT bulk files that don't use the Area / Element / Item / Year layout.** Checked against the live bulk index on 2026-11-08, 20 of 69 domains use other columns, and all 20 failed with a bare `KeyError`, including `WCAD`, the default domain. `access.fetcher._normalize_bulk_layout` now maps each layout onto the standard columns:
   - **WCAD**: `Census Year` ("2002/03") becomes `Year` (its first four digits, the year the census started); `Year Code` keeps the census year code. `WCA Round` is dropped: it is the ten-year programme round, which follows from the census year, and keeping it would split every variable by round.
   - **FA**: `Recipient Country` is the area.
   - **TCLI, AE, AF**: `Indicator` takes the Element role.
