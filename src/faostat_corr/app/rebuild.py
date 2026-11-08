@@ -158,6 +158,9 @@ def rebuild_pair_series(
       would carry (observation keys where only some third variable has data)
       are NaN for both of these two columns and drop out of the
       pairwise-complete scatter, so they can't change the result.
+      `within` is column-independent bit for bit, not just up to round-off
+      (see transform.transforms._within) - which Spearman needs, since
+      ranking breaks analytically tied residuals on round-off.
     - Winsorisation (review item A2) is also per-column: `winsorize_columns`
       computes each column's clipping bounds from that column's own
       non-missing values via `np.nanquantile`, so the extra NaN rows a

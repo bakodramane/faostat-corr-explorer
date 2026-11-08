@@ -163,6 +163,90 @@ def test_within_preserves_nan_where_original_value_missing():
     assert not np.isnan(residual[0, 0])
 
 
+def _balanced_panel_with_tied_residuals():
+    """A complete (no-NaN) 3-area x 10-year column whose middle area sits
+    exactly on the panel's area-year interaction trend, so its two-way
+    residuals are analytically all equal - ties that Spearman's ranking
+    then breaks on whatever round-off the demeaning leaves behind."""
+    observation_keys = [(area, year) for area in ("A", "B", "C") for year in range(2000, 2010)]
+    values = [
+        50.0 + 15 * a + 6 * i + 0.8 * a * i + (i % 2) * 3 for a in range(3) for i in range(10)
+    ]
+    return observation_keys, np.array(values, dtype=np.float32)[:, None]
+
+
+def test_within_column_is_bit_identical_with_extra_rows_missing_for_it():
+    """A column's within residual must not depend on rows where it is
+    missing - e.g. observation keys only some other variable has, which the
+    full-catalogue matrix carries but app.rebuild.rebuild_pair_series's
+    two-variable matrix does not. Under pandas 3.x, groupby-mean on float32
+    returns float64 for a NaN-free column but float32 for one with any NaN,
+    so these extra rows used to change the demeaning precision and, through
+    tie-breaking on round-off, a Spearman r."""
+    keys, column = _balanced_panel_with_tied_residuals()
+    extra_keys = keys + [("D", year) for year in range(2000, 2010)]
+    padded = np.full((len(extra_keys), 2), np.nan, dtype=np.float32)
+    padded[: len(keys), 0] = column[:, 0]
+    padded[len(keys):, 1] = np.arange(10, dtype=np.float32)
+
+    alone = apply_transform(column, keys, "within")[:, 0]
+    with_extra_rows = apply_transform(padded, extra_keys, "within")[: len(keys), 0]
+
+    np.testing.assert_array_equal(with_extra_rows, alone)
+    np.testing.assert_array_equal(
+        rank_transform(with_extra_rows[:, None]), rank_transform(alone[:, None])
+    )
+
+
+def test_within_rounds_analytically_zero_residuals_to_exact_ties():
+    """Area "B" lies exactly on the panel's interaction trend, so its two-way
+    residuals are analytically zero. They must come out as exact zeros, not
+    round-off around zero, so Spearman ranks them as ties (one shared
+    average rank) instead of ordering them by noise."""
+    keys, column = _balanced_panel_with_tied_residuals()
+    middle_area = [row for row, (area, _) in enumerate(keys) if area == "B"]
+
+    residual = apply_transform(column, keys, "within")
+    ranks = rank_transform(residual)
+
+    np.testing.assert_array_equal(residual[middle_area, 0], 0.0)
+    assert len(set(ranks[middle_area, 0])) == 1
+    # The other areas' genuine residuals are untouched.
+    assert np.all(residual[[row for row in range(len(keys)) if row not in middle_area], 0] != 0.0)
+
+
+def test_within_keeps_genuine_residuals_of_a_small_scale_variable():
+    """The rounding threshold is relative to the column's own spread, so a
+    variable measured on a tiny scale keeps its residuals - an absolute
+    1e-6 threshold would have zeroed this whole column."""
+    rng = np.random.default_rng(23)
+    keys = [(area, year) for area in ("A", "B", "C") for year in range(2000, 2008)]
+    column = (rng.normal(size=(len(keys), 1)) * 1e-7 + 1e-6).astype(np.float32)
+
+    residual = apply_transform(column, keys, "within")
+
+    assert np.count_nonzero(residual) == len(keys)
+
+
+def test_within_column_is_bit_identical_beside_a_slow_converging_neighbour():
+    """Convergence is per column: a neighbouring column that needs many more
+    alternating-projection rounds (a staircase-shaped unbalanced panel) must
+    not hand this column extra rounds, and so different round-off, than it
+    gets when transformed alone."""
+    keys, column = _balanced_panel_with_tied_residuals()
+    rng = np.random.default_rng(5)
+    neighbour = rng.normal(loc=100.0, scale=20.0, size=(len(keys), 1)).astype(np.float32)
+    for row, (area, year) in enumerate(keys):
+        if (area == "B" and year < 2004) or (area == "C" and year < 2007):
+            neighbour[row, 0] = np.nan
+    side_by_side = np.hstack([column, neighbour])
+
+    alone = apply_transform(column, keys, "within")[:, 0]
+    beside_neighbour = apply_transform(side_by_side, keys, "within")[:, 0]
+
+    np.testing.assert_array_equal(beside_neighbour, alone)
+
+
 def test_rank_transform_averages_ties_and_preserves_nan():
     matrix = np.array([[10.0], [20.0], [20.0], [5.0], [np.nan]], dtype=np.float32)
 

@@ -275,7 +275,7 @@ def section_building(doc):
         doc,
         ["Option", "Default", "Meaning"],
         [
-            ["--domain", "QCL", "Domain code; repeat for several domains."],
+            ["--domain", "WCAD", "Domain code; repeat for several domains."],
             ["--source", "auto", "auto: item-chunked API, falls back to bulk after repeated transient failures. api: API only. bulk: bulk download only, no credentials needed."],
             ["--transient-failure-threshold", "3 (see CLI help)", "Per-item failures tolerated before 'auto' falls back to bulk."],
         ],
@@ -287,7 +287,7 @@ def section_building(doc):
         doc,
         ["Option", "Default", "Meaning"],
         [
-            ["--domain", "QCL", "Domain code to consider; repeat for several."],
+            ["--domain", "WCAD", "Domain code to consider; repeat for several."],
             ["--max-age-hours", "24", "Re-pull only if the last successful pull is older than this."],
             ["--source / --transient-failure-threshold", "as build", "Same meaning as build."],
         ],
@@ -305,7 +305,7 @@ def section_building(doc):
         doc,
         ["Option", "Default", "Meaning"],
         [
-            ["--domain", "QCL", "Domain(s) in scope; repeat for a cross-domain build."],
+            ["--domain", "WCAD", "Domain(s) in scope; repeat for a cross-domain build."],
             ["--transform", "logdiff", "levels, log, growth, logdiff, diff, within, within_log, or rank."],
             ["--method", "pearson", "pearson or spearman."],
             ["--min-overlap", "30", "Minimum shared (area, year) cells for a pair to be reported."],

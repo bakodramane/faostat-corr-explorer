@@ -24,6 +24,7 @@ from faostat_corr.engine.topk import (
     build_topk_blocks,
 )
 from faostat_corr.storage.cache import (
+    DEFAULT_DOMAIN,
     domain_manifest_entry,
     is_domain_stale,
     load_area_registry_multi,
@@ -368,7 +369,7 @@ def main(argv: list[str] | None = None) -> None:
         action="append",
         dest="domains",
         help="FAOSTAT domain code; pass --domain more than once for multiple "
-        "domains (default: QCL).",
+        f"domains (default: {DEFAULT_DOMAIN}).",
     )
     build_parser.add_argument(
         "--source",
@@ -398,7 +399,7 @@ def main(argv: list[str] | None = None) -> None:
         action="append",
         dest="domains",
         help="Domain code to consider for refresh; pass more than once for "
-        "several (default: QCL).",
+        f"several (default: {DEFAULT_DOMAIN}).",
     )
     refresh_parser.add_argument(
         "--max-age-hours",
@@ -421,7 +422,7 @@ def main(argv: list[str] | None = None) -> None:
         action="append",
         dest="domains",
         help="Cached FAOSTAT domain code to include in scope; pass more than "
-        "once for a multi-domain (cross-domain) build (default: QCL).",
+        f"once for a multi-domain (cross-domain) build (default: {DEFAULT_DOMAIN}).",
     )
     correlate_parser.add_argument(
         # "logdiff" (review item A2) is the default rather than "growth": a
@@ -539,13 +540,13 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.command == "build":
         build(
-            args.domains or ["QCL"],
+            args.domains or [DEFAULT_DOMAIN],
             source=args.source,
             transient_failure_threshold=args.transient_failure_threshold,
         )
     elif args.command == "refresh":
         refresh(
-            args.domains or ["QCL"],
+            args.domains or [DEFAULT_DOMAIN],
             max_age_hours=args.max_age_hours,
             source=args.source,
             transient_failure_threshold=args.transient_failure_threshold,
@@ -562,7 +563,7 @@ def main(argv: list[str] | None = None) -> None:
         else:
             area_codes = None
         correlate(
-            domains=args.domains or ["QCL"],
+            domains=args.domains or [DEFAULT_DOMAIN],
             transform=args.transform,
             method=args.method,
             min_overlap=args.min_overlap,

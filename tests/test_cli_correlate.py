@@ -376,3 +376,27 @@ def test_export_store_via_main_argv_with_config_hash_filter(monkeypatch, tmp_pat
 
     exported = pd.read_parquet(out_path)
     assert set(exported["config_hash"]) == {config_hash}
+
+
+@pytest.mark.parametrize("command", ["build", "refresh", "correlate"])
+def test_omitted_domain_defaults_to_world_census_of_agriculture(monkeypatch, command):
+    """Every command's --domain falls back to DEFAULT_DOMAIN (WCAD) when
+    omitted, so the CLI and the dashboard agree on the default domain."""
+    from faostat_corr.storage.cache import DEFAULT_DOMAIN
+
+    captured = {}
+
+    def fake(domains, *args, **kwargs):
+        captured["domains"] = domains
+
+    def fake_correlate(**kwargs):
+        captured["domains"] = kwargs["domains"]
+
+    monkeypatch.setattr(cli, "build", fake)
+    monkeypatch.setattr(cli, "refresh", fake)
+    monkeypatch.setattr(cli, "correlate", fake_correlate)
+
+    cli.main([command])
+
+    assert DEFAULT_DOMAIN == "WCAD"
+    assert captured["domains"] == [DEFAULT_DOMAIN]

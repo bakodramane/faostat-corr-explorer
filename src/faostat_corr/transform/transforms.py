@@ -211,43 +211,134 @@ def _within(matrix: np.ndarray, observation_keys: list[tuple[str, int]]) -> np.n
     panels. For an already-balanced panel this converges to exactly the
     closed form's answer (tests/test_transforms.py).
 
-    A cell that starts missing stays missing throughout: `residual` is
-    seeded from `df` itself, so NaN propagates through every subtraction at
-    that position, and the final `.where(df.notna())` is a cheap defensive
-    mask rather than the only thing keeping missing cells missing.
+    Each column's result depends only on that column's own non-missing
+    cells - bit for bit, not just up to round-off - so a variable's residual
+    is identical whether it is transformed alone, alongside one partner
+    (app.rebuild.rebuild_pair_series) or inside a whole catalogue's matrix
+    (rebuild_transformed_matrix). That matters because the residual is
+    often analytically tied (e.g. exactly zero for an area sitting on the
+    panel's linear trend), and Spearman's ranking then breaks those ties on
+    whatever round-off is left. Three things guarantee it:
+
+    - The arithmetic is always float64, then cast to float32 once at the
+      end. pandas' groupby mean is avoided because its result dtype is not
+      stable: pandas 3.x returns float64 for a float32 column with no
+      missing values but float32 for one with any NaN, so the same column
+      used to be demeaned at different precisions depending on whether
+      *other* variables added NaN rows to the matrix.
+    - Group sums use `np.bincount`, which adds each column's values in row
+      order with missing cells contributing an exact 0.0, so extra rows that
+      are missing for a column (observation keys only some other variable
+      has) leave its sums unchanged.
+    - Convergence is tracked per column: a column stops being updated as
+      soon as it has converged, so a slow-converging neighbour cannot give
+      it extra rounds (and different round-off) it would not get alone.
+
+    Residuals at or below the column's relative tolerance (std x 1e-6) are
+    rounded to exactly 0.0, so analytically tied cells become exact ties
+    and rank_transform gives them an average rank, independent of round-off.
+
+    A cell that starts missing stays missing: missing cells are held at 0.0
+    during the loop (so they add nothing to any group sum) and set back to
+    NaN at the end.
     """
-    areas = [key[0] for key in observation_keys]
-    years = [key[1] for key in observation_keys]
-    df = pd.DataFrame(matrix)
+    values = np.asarray(matrix, dtype=np.float64)
+    if values.size == 0:
+        return values.astype(np.float32)
+    observed = ~np.isnan(values)
+    result = np.where(observed, values, 0.0)
+    mask = observed.astype(np.float64)
 
-    with np.errstate(invalid="ignore"), warnings.catch_warnings():
-        # An all-missing or constant column has zero (or NaN) standard
-        # deviation and nothing left for alternation to remove; both are
-        # expected inputs (standardize_columns drops them later), not a
-        # signal to surface as a warning here.
-        warnings.simplefilter("ignore", category=RuntimeWarning)
-        std = df.std(skipna=True)
-        tolerance = (std.fillna(0.0) * _WITHIN_CONVERGENCE_RTOL).clip(
-            lower=_WITHIN_CONVERGENCE_ATOL
-        )
+    # Each column's own sample standard deviation, from the same sequential
+    # sums as the group means below (a single group spanning every row), so
+    # the tolerance - and with it the number of rounds a column gets - is
+    # unaffected by other rows too. A column with fewer than two observed
+    # cells gets std 0, i.e. the absolute floor.
+    whole_column = _Grouping(np.zeros(len(values), dtype=np.intp), 1, mask)
+    centred = (result - whole_column.means(result)) * mask
+    count = whole_column.counts[0]
+    sum_squares = whole_column.sums(centred * centred)[0]
+    std = np.sqrt(np.divide(sum_squares, count - 1, out=np.zeros_like(sum_squares), where=count > 1))
+    relative_tolerance = std * _WITHIN_CONVERGENCE_RTOL
+    tolerance = np.maximum(relative_tolerance, _WITHIN_CONVERGENCE_ATOL)
 
-        residual = df.copy()
-        for _ in range(_WITHIN_MAX_ITERATIONS):
-            area_delta = residual.groupby(areas).transform("mean")
-            residual = residual - area_delta
-            year_delta = residual.groupby(years).transform("mean")
-            residual = residual - year_delta
+    group_codes = []
+    for labels in ([key[0] for key in observation_keys], [key[1] for key in observation_keys]):
+        codes, uniques = pd.factorize(pd.Series(labels), sort=False)
+        group_codes.append((codes, len(uniques)))
 
-            # The largest of this round's two half-steps, per column - once
-            # it falls under that column's own tolerance, further rounds
-            # would change it by less than float32 can represent anyway. A
-            # NaN here (an all-missing column, whose group means are NaN by
-            # construction) is treated as already converged: there is
-            # nothing further alternation could do to it.
-            max_abs_change = pd.concat([area_delta.abs(), year_delta.abs()]).max()
-            converged = max_abs_change.isna() | (max_abs_change <= tolerance)
-            if converged.all():
-                break
+    # The loop works on a compact block holding only the still-active
+    # columns; a column is written back to `result` once, when it converges
+    # (or at the iteration cap), and dropped from the block.
+    active = np.arange(values.shape[1])
+    block = result.copy()
+    block_mask = mask
+    groupings = None
+    for _ in range(_WITHIN_MAX_ITERATIONS):
+        if groupings is None:
+            groupings = [_Grouping(codes, n_groups, block_mask) for codes, n_groups in group_codes]
+        max_abs_change = np.zeros(block.shape[1])
+        for grouping in groupings:
+            delta = grouping.means(block)[grouping.codes]
+            delta *= block_mask  # missing cells stay at exactly 0.0
+            block -= delta
+            np.maximum(max_abs_change, np.abs(delta).max(axis=0), out=max_abs_change)
 
-    residual = residual.where(df.notna())
-    return residual.to_numpy(dtype=np.float32)
+        # Once this round's largest half-step falls under a column's own
+        # tolerance, further rounds would change it by less than float32 can
+        # represent anyway, so that column is frozen from here on. An
+        # all-missing column has all-zero deltas, so it converges at once.
+        still_active = max_abs_change > tolerance[active]
+        if not still_active.all():
+            result[:, active[~still_active]] = block[:, ~still_active]
+            active = active[still_active]
+            block = block[:, still_active]
+            block_mask = block_mask[:, still_active]
+            groupings = None
+        if active.size == 0:
+            break
+    result[:, active] = block
+
+    # Residuals within the column's own convergence tolerance are below the
+    # accuracy the loop works to - its stopping rule alone can leave an
+    # analytic zero (e.g. an area lying exactly on the panel's trend) this
+    # far from 0, besides float round-off - so they are rounded to exactly
+    # 0.0. Otherwise Spearman's ranking would order those cells by that
+    # leftover error instead of treating them as the ties they are. Only the relative part of the
+    # tolerance (std x _WITHIN_CONVERGENCE_RTOL) is used: the absolute
+    # floor would also zero genuine residuals of a small-scale variable
+    # (std of order 1e-6 or below), and a constant column, whose relative
+    # tolerance is 0, is left as it is.
+    result[np.abs(result) <= relative_tolerance] = 0.0
+
+    return np.where(observed, result, np.nan).astype(np.float32)
+
+
+class _Grouping:
+    """Per-(group, column) means of a 2-D float64 block, for one of
+    `_within`'s two groupings (area or year).
+
+    Sums come from one `np.bincount` over the flattened block, with every
+    (group, column) pair given its own bin. Flattening is row-major, so each
+    bin accumulates its column's values sequentially in row order, and the
+    missing cells - held at 0.0 - add exactly nothing. A column's means are
+    therefore the same bit for bit whichever other rows or columns the block
+    carries. The bin layout and the observed-cell counts depend only on the
+    block's columns, not their values, so they are built once per active
+    column set and reused across rounds.
+    """
+
+    def __init__(self, codes: np.ndarray, n_groups: int, mask: np.ndarray) -> None:
+        n_cols = mask.shape[1]
+        self.codes = codes
+        self._shape = (n_cols, n_groups)
+        self._bins = (codes[:, None] + n_groups * np.arange(n_cols)[None, :]).ravel()
+        self.counts = self.sums(mask)
+
+    def sums(self, block: np.ndarray) -> np.ndarray:
+        sums = np.bincount(self._bins, weights=block.ravel(), minlength=self._shape[0] * self._shape[1])
+        return sums.reshape(self._shape).T
+
+    def means(self, block: np.ndarray) -> np.ndarray:
+        sums = self.sums(block)
+        return np.divide(sums, self.counts, out=np.zeros_like(sums), where=self.counts > 0)

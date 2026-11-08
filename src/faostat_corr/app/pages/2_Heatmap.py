@@ -21,7 +21,12 @@ from faostat_corr.app.plotting import (
 )
 from faostat_corr.app.rebuild import rebuild_transformed_matrix
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, masked_pearson
-from faostat_corr.storage.cache import domain_manifest_entry, list_cached_domains, load_raw_multi
+from faostat_corr.storage.cache import (
+    DEFAULT_DOMAIN,
+    domain_manifest_entry,
+    list_cached_domains,
+    load_raw_multi,
+)
 from faostat_corr.storage.registry import build_variable_registry
 from faostat_corr.transform.filters import (
     DEFAULT_MIN_VARIABLE_COVERAGE,
@@ -105,11 +110,11 @@ domains = list_cached_domains()
 if not domains:
     st.info(
         "No cached domains found. Run "
-        "`python -m faostat_corr.cli build --domain QCL` first."
+        f"`python -m faostat_corr.cli build --domain {DEFAULT_DOMAIN}` first."
     )
     st.stop()
 
-default_domain_index = domains.index("QCL") if "QCL" in domains else 0
+default_domain_index = domains.index(DEFAULT_DOMAIN) if DEFAULT_DOMAIN in domains else 0
 domain = st.selectbox("Domain", domains, index=default_domain_index)
 
 st.sidebar.header("Configuration")

@@ -43,6 +43,7 @@ from faostat_corr.engine.coverage import gap_coverage
 from faostat_corr.engine.relationships import build_relationship_lookup, classify_pair
 from faostat_corr.engine.residuals import compute_residuals
 from faostat_corr.storage.cache import (
+    DEFAULT_DOMAIN,
     domain_manifest_entry,
     list_cached_domains,
     load_area_registry_multi,
@@ -198,12 +199,12 @@ cached_domains = list_cached_domains()
 if not cached_domains:
     st.info(
         "No cached domains found. Run "
-        "`python -m faostat_corr.cli build --domain QCL` first."
+        f"`python -m faostat_corr.cli build --domain {DEFAULT_DOMAIN}` first."
     )
     st.stop()
 
 st.sidebar.header("Scope")
-default_domains = ["QCL"] if "QCL" in cached_domains else cached_domains[:1]
+default_domains = [DEFAULT_DOMAIN] if DEFAULT_DOMAIN in cached_domains else cached_domains[:1]
 domains = st.sidebar.multiselect(
     "Domains to include (cross-domain scope)", cached_domains, default=default_domains
 )
