@@ -234,6 +234,10 @@ def _within(matrix: np.ndarray, observation_keys: list[tuple[str, int]]) -> np.n
       soon as it has converged, so a slow-converging neighbour cannot give
       it extra rounds (and different round-off) it would not get alone.
 
+    Residuals at or below the column's relative tolerance (std x 1e-6) are
+    rounded to exactly 0.0, so analytically tied cells become exact ties
+    and rank_transform gives them an average rank, independent of round-off.
+
     A cell that starts missing stays missing: missing cells are held at 0.0
     during the loop (so they add nothing to any group sum) and set back to
     NaN at the end.
@@ -255,7 +259,8 @@ def _within(matrix: np.ndarray, observation_keys: list[tuple[str, int]]) -> np.n
     count = whole_column.counts[0]
     sum_squares = whole_column.sums(centred * centred)[0]
     std = np.sqrt(np.divide(sum_squares, count - 1, out=np.zeros_like(sum_squares), where=count > 1))
-    tolerance = np.maximum(std * _WITHIN_CONVERGENCE_RTOL, _WITHIN_CONVERGENCE_ATOL)
+    relative_tolerance = std * _WITHIN_CONVERGENCE_RTOL
+    tolerance = np.maximum(relative_tolerance, _WITHIN_CONVERGENCE_ATOL)
 
     group_codes = []
     for labels in ([key[0] for key in observation_keys], [key[1] for key in observation_keys]):
@@ -293,6 +298,18 @@ def _within(matrix: np.ndarray, observation_keys: list[tuple[str, int]]) -> np.n
         if active.size == 0:
             break
     result[:, active] = block
+
+    # Residuals within the column's own convergence tolerance are below the
+    # accuracy the loop works to - its stopping rule alone can leave an
+    # analytic zero (e.g. an area lying exactly on the panel's trend) this
+    # far from 0, besides float round-off - so they are rounded to exactly
+    # 0.0. Otherwise Spearman's ranking would order those cells by that
+    # leftover error instead of treating them as the ties they are. Only the relative part of the
+    # tolerance (std x _WITHIN_CONVERGENCE_RTOL) is used: the absolute
+    # floor would also zero genuine residuals of a small-scale variable
+    # (std of order 1e-6 or below), and a constant column, whose relative
+    # tolerance is 0, is left as it is.
+    result[np.abs(result) <= relative_tolerance] = 0.0
 
     return np.where(observed, result, np.nan).astype(np.float32)
 

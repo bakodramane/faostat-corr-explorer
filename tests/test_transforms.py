@@ -198,6 +198,36 @@ def test_within_column_is_bit_identical_with_extra_rows_missing_for_it():
     )
 
 
+def test_within_rounds_analytically_zero_residuals_to_exact_ties():
+    """Area "B" lies exactly on the panel's interaction trend, so its two-way
+    residuals are analytically zero. They must come out as exact zeros, not
+    round-off around zero, so Spearman ranks them as ties (one shared
+    average rank) instead of ordering them by noise."""
+    keys, column = _balanced_panel_with_tied_residuals()
+    middle_area = [row for row, (area, _) in enumerate(keys) if area == "B"]
+
+    residual = apply_transform(column, keys, "within")
+    ranks = rank_transform(residual)
+
+    np.testing.assert_array_equal(residual[middle_area, 0], 0.0)
+    assert len(set(ranks[middle_area, 0])) == 1
+    # The other areas' genuine residuals are untouched.
+    assert np.all(residual[[row for row in range(len(keys)) if row not in middle_area], 0] != 0.0)
+
+
+def test_within_keeps_genuine_residuals_of_a_small_scale_variable():
+    """The rounding threshold is relative to the column's own spread, so a
+    variable measured on a tiny scale keeps its residuals - an absolute
+    1e-6 threshold would have zeroed this whole column."""
+    rng = np.random.default_rng(23)
+    keys = [(area, year) for area in ("A", "B", "C") for year in range(2000, 2008)]
+    column = (rng.normal(size=(len(keys), 1)) * 1e-7 + 1e-6).astype(np.float32)
+
+    residual = apply_transform(column, keys, "within")
+
+    assert np.count_nonzero(residual) == len(keys)
+
+
 def test_within_column_is_bit_identical_beside_a_slow_converging_neighbour():
     """Convergence is per column: a neighbouring column that needs many more
     alternating-projection rounds (a staircase-shaped unbalanced panel) must
