@@ -258,3 +258,21 @@ def test_official_share_one_vs_all_treats_missing_official_data_as_zero():
     share = official_share_one_vs_all(matrix, official, target_index=0, min_overlap=1)
 
     assert share[1] == pytest.approx(0.0)
+
+
+def test_masked_pearson_cross_column_chunking_matches_single_pass():
+    """masked_pearson_cross takes `b` a chunk of columns at a time to bound
+    memory; the chunk size must not change any coefficient or overlap."""
+    import numpy as np
+
+    from faostat_corr.engine.correlate import masked_pearson_cross
+
+    rng = np.random.default_rng(7)
+    matrix = rng.standard_normal((400, 37)).astype(np.float32)
+    matrix[rng.random(matrix.shape) < 0.4] = np.nan
+    block = matrix[:, :5]
+    r_whole, n_whole = masked_pearson_cross(block, matrix, min_overlap=10, chunk_bytes=10**9)
+    for chunk_columns in (1, 4, 36):
+        r, n = masked_pearson_cross(block, matrix, min_overlap=10, chunk_bytes=8 * 400 * chunk_columns)
+        np.testing.assert_allclose(r, r_whole, rtol=1e-6, atol=1e-7, equal_nan=True)
+        np.testing.assert_array_equal(n, n_whole)

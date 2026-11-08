@@ -3,14 +3,9 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from faostat_corr.storage.cache import load_area_registry_multi, load_raw_multi
-from faostat_corr.transform.filters import (
-    exclude_aggregate_areas,
-    filter_by_area_codes,
-    filter_by_variable_coverage,
-    filter_by_year_range,
-)
-from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER, filter_by_flag
+from faostat_corr.storage.cache import load_area_registry_multi, load_raw
+from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER
+from faostat_corr.transform.scope import build_scope, filter_domain_rows
 from faostat_corr.transform.standardize import standardize_columns
 from faostat_corr.transform.transforms import apply_transform, rank_transform, winsorize_columns
 from faostat_corr.transform.wide import ObservationKey, VariableId, build_wide_matrix
@@ -34,7 +29,8 @@ def rebuild_transformed_matrix(
     scope) -> filter(year range) -> filter(flags) -> filter(coverage) ->
     transform -> winsorize -> (rank if spearman) pipeline
     faostat_corr.cli.correlate uses before standardising and running the
-    blocked top-K builder.
+    blocked top-K builder. Domains are loaded and pivoted one at a time
+    (transform.scope.build_scope), so a full-catalogue scope fits in memory.
 
     Used by the leaderboard scatter to reproduce a stored row's exact
     points from its own recorded provenance, rather than from whatever a
@@ -51,19 +47,36 @@ def rebuild_transformed_matrix(
     year scope, before coverage - so a variable whose coverage is thin once
     estimated cells are excluded is dropped on that basis too.
     """
-    raw = load_raw_multi(domains)
-    if exclude_aggregates:
-        raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
-    raw = filter_by_area_codes(raw, area_codes)
-    raw = filter_by_year_range(raw, year_from, year_to)
-    raw = filter_by_flag(raw, flag_filter)
-    raw = filter_by_variable_coverage(raw, min_variable_coverage)
-    wide = build_wide_matrix(raw)
-    transformed = apply_transform(wide.values, wide.observation_keys, transform)
+    wide = build_scope(
+        domains,
+        exclude_aggregates=exclude_aggregates,
+        min_variable_coverage=min_variable_coverage,
+        year_from=year_from,
+        year_to=year_to,
+        area_codes=area_codes,
+        flag_filter=flag_filter,
+    ).wide
+    transformed = transform_values(
+        wide.values, wide.observation_keys, transform=transform, method=method, winsorize=winsorize
+    )
+    return transformed, wide.variables, wide.observation_keys
+
+
+def transform_values(
+    values: np.ndarray,
+    observation_keys: list[ObservationKey],
+    *,
+    transform: str,
+    method: str,
+    winsorize: float = 0.0,
+) -> np.ndarray:
+    """transform -> winsorize -> (rank if spearman), the step every build
+    path applies to a raw-levels wide matrix before standardising."""
+    transformed = apply_transform(values, observation_keys, transform)
     transformed = winsorize_columns(transformed, winsorize)
     if method == "spearman":
         transformed = rank_transform(transformed)
-    return transformed, wide.variables, wide.observation_keys
+    return transformed
 
 
 def rebuild_standardized_matrix(
@@ -187,19 +200,29 @@ def rebuild_pair_series(
     aggregate areas - which the leaderboard page already handles.
     """
     domains = sorted({variable_a[0], variable_b[0]})
-    raw = load_raw_multi(domains)
-    if exclude_aggregates:
-        raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
-    raw = filter_by_area_codes(raw, area_codes)
-    raw = filter_by_year_range(raw, year_from, year_to)
-    raw = filter_by_flag(raw, flag_filter)
-
-    raw = raw.loc[_pair_row_mask(raw, variable_a, variable_b)]
+    area_registry = load_area_registry_multi(domains) if exclude_aggregates else None
+    frames = []
+    for domain_code in domains:
+        raw = load_raw(domain_code)
+        # Narrow to the pair's rows first: the remaining filters act row by
+        # row, so the order doesn't change the result, and a large domain's
+        # other variables are never copied.
+        raw = raw.loc[_pair_row_mask(raw, variable_a, variable_b)]
+        frames.append(
+            filter_domain_rows(
+                raw,
+                area_registry=area_registry,
+                area_codes=area_codes,
+                year_from=year_from,
+                year_to=year_to,
+                flag_filter=flag_filter,
+            )
+        )
+    raw = pd.concat(frames, ignore_index=True)
     wide = build_wide_matrix(raw)
-    transformed = apply_transform(wide.values, wide.observation_keys, transform)
-    transformed = winsorize_columns(transformed, winsorize)
-    if method == "spearman":
-        transformed = rank_transform(transformed)
+    transformed = transform_values(
+        wide.values, wide.observation_keys, transform=transform, method=method, winsorize=winsorize
+    )
 
     index_a = wide.variables.index(variable_a)
     index_b = wide.variables.index(variable_b)

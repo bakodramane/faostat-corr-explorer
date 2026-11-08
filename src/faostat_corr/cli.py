@@ -16,6 +16,7 @@ from faostat_corr.access.fetcher import (
 )
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP
 from faostat_corr.engine.relationships import build_relationship_lookup
+from faostat_corr.engine.threads import limit_blas_threads
 from faostat_corr.engine.topk import (
     DEFAULT_BLOCK_SIZE,
     DEFAULT_MECHANICAL_MODE,
@@ -25,10 +26,9 @@ from faostat_corr.engine.topk import (
 )
 from faostat_corr.storage.cache import (
     DEFAULT_DOMAIN,
+    data_dir_sync_warning,
     domain_manifest_entry,
     is_domain_stale,
-    load_area_registry_multi,
-    load_raw_multi,
     save_area_registry,
     save_raw,
 )
@@ -42,17 +42,14 @@ from faostat_corr.storage.correlation_store import (
     open_store,
     write_topk_block,
 )
-from faostat_corr.storage.registry import build_area_registry, build_variable_registry
+from faostat_corr.storage.registry import build_area_registry
 from faostat_corr.transform.filters import (
     DEFAULT_MIN_VARIABLE_COVERAGE,
     area_codes_for_group,
-    exclude_aggregate_areas,
-    filter_by_area_codes,
-    filter_by_variable_coverage,
-    filter_by_year_range,
     read_area_codes_csv,
 )
-from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER, FLAG_FILTERS, filter_by_flag
+from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER, FLAG_FILTERS
+from faostat_corr.transform.scope import build_scope
 from faostat_corr.transform.standardize import standardize_columns
 from faostat_corr.transform.transforms import (
     DEFAULT_WINSORIZE_LIMIT,
@@ -61,7 +58,6 @@ from faostat_corr.transform.transforms import (
     rank_transform,
     winsorize_columns,
 )
-from faostat_corr.transform.wide import build_wide_matrix
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -191,6 +187,7 @@ def correlate(
     year_to: int | None = None,
     area_codes: list[str] | None = None,
     flag_filter: str = DEFAULT_FLAG_FILTER,
+    threads: int | None = None,
 ) -> None:
     """Build the blocked top-K correlation store from cached domains
     (architecture.md §4.1, §6.4): load -> filter -> transform -> winsorize
@@ -207,7 +204,12 @@ def correlate(
     provenance (official/estimated-or-imputed/other) rather than by area or
     year; it is applied after aggregate exclusion (which operates on Area
     Code, not Flag) and before the coverage filter, so a row a flag_filter
-    drops also correctly counts against variable coverage."""
+    drops also correctly counts against variable coverage.
+
+    threads caps the BLAS threads used by the matrix products (see
+    engine.threads); None means the default, 0 the library's own. It
+    changes speed only, never a coefficient, so it isn't part of
+    config_hash."""
     config_hash = compute_config_hash(
         domains=domains,
         transform=transform,
@@ -271,22 +273,32 @@ def correlate(
     elif force:
         clear_config(conn, config_hash)
 
-    logger.info("Loading cached raw data for domains: %s", domains)
-    raw = load_raw_multi(domains)
-    if exclude_aggregates:
-        raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
-    raw = filter_by_area_codes(raw, area_codes)
-    raw = filter_by_year_range(raw, year_from, year_to)
-    raw = filter_by_flag(raw, flag_filter)
-    raw = filter_by_variable_coverage(raw, min_variable_coverage)
+    logger.info("Loading cached raw data for domains (one at a time): %s", domains)
+    scope = build_scope(
+        domains,
+        exclude_aggregates=exclude_aggregates,
+        min_variable_coverage=min_variable_coverage,
+        year_from=year_from,
+        year_to=year_to,
+        area_codes=area_codes,
+        flag_filter=flag_filter,
+        with_registry=True,
+    )
 
     # Built from this same build's own raw data (review item A4), so the
     # classifier's item/element labels always match whatever this scope's
     # domains actually call things, rather than a table maintained
     # separately from the data it describes.
-    relationship_lookup = build_relationship_lookup(build_variable_registry(raw))
+    relationship_lookup = build_relationship_lookup(scope.registry)
 
-    wide = build_wide_matrix(raw)
+    wide = scope.wide
+    del scope
+    logger.info(
+        "Wide matrix: %d country-years x %d variables (%.1f GB).",
+        wide.values.shape[0],
+        wide.values.shape[1],
+        wide.values.nbytes / 1e9,
+    )
     transformed = apply_transform(wide.values, wide.observation_keys, transform)
     transformed = winsorize_columns(transformed, winsorize)
     if method == "spearman":
@@ -295,6 +307,9 @@ def correlate(
 
     package_version = _package_version()
     built_at = datetime.now(timezone.utc).isoformat()
+    applied_threads = limit_blas_threads(threads)
+    if applied_threads:
+        logger.info("Using %d BLAS threads (set --threads to change).", applied_threads)
 
     logger.info(
         "Building blocked top-%d correlations over %d variables "
@@ -457,7 +472,22 @@ def main(argv: list[str] | None = None) -> None:
         "of the default exclusion.",
     )
     correlate_parser.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
-    correlate_parser.add_argument("--block-size", type=int, default=DEFAULT_BLOCK_SIZE)
+    correlate_parser.add_argument(
+        "--block-size",
+        type=int,
+        default=DEFAULT_BLOCK_SIZE,
+        help="Source variables per block (default: %(default)s). Peak memory "
+        "grows with block size x number of variables; halve it if a very "
+        "wide build runs short of RAM.",
+    )
+    correlate_parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="BLAS threads for the matrix products (default: half the "
+        "logical CPUs, or FAOSTAT_CORR_THREADS if set; 0 leaves the "
+        "library's own default). Speed only - results are unchanged.",
+    )
     correlate_parser.add_argument(
         "--mechanical",
         choices=MECHANICAL_MODES,
@@ -538,6 +568,10 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     args = parser.parse_args(argv)
+    if args.command in ("build", "refresh", "correlate"):
+        sync_warning = data_dir_sync_warning()
+        if sync_warning:
+            logger.warning(sync_warning)
     if args.command == "build":
         build(
             args.domains or [DEFAULT_DOMAIN],
@@ -578,6 +612,7 @@ def main(argv: list[str] | None = None) -> None:
             year_to=args.year_to,
             area_codes=area_codes,
             flag_filter=args.flag_filter,
+            threads=args.threads,
         )
     elif args.command == "export-store":
         export_store(out=args.out, config_hash=args.config_hash)

@@ -1,17 +1,54 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
+from dotenv import dotenv_values
 
 # World Census of Agriculture - structural data from agricultural censuses.
 # The default domain for the CLI (when --domain is omitted) and the
 # dashboard's initial domain selection, wherever that domain is cached.
 DEFAULT_DOMAIN = "WCAD"
 
-DATA_DIR = Path("data")
+# Where the raw cache, registries, manifest and correlation store live.
+# Read from the environment or the project's .env file (without loading
+# the rest of .env into the environment), defaulting to ./data as before.
+# A full-catalogue cache is several GB plus a DuckDB file written in place,
+# which a synced folder (OneDrive, SharePoint, Dropbox, Google Drive)
+# re-uploads constantly and can lock mid-write, so point this outside any
+# synced folder.
+DATA_DIR_ENV_VAR = "FAOSTAT_CORR_DATA_DIR"
+_SYNC_ENV_VARS = ("OneDrive", "OneDriveCommercial", "OneDriveConsumer")
+_SYNC_FOLDER_NAMES = ("onedrive", "dropbox", "google drive", "googledrive", "my drive", "icloud")
+
+
+def _configured_data_dir() -> Path:
+    configured = os.environ.get(DATA_DIR_ENV_VAR) or dotenv_values().get(DATA_DIR_ENV_VAR)
+    return Path(configured).expanduser() if configured else Path("data")
+
+
+def data_dir_sync_warning(data_dir: Path | None = None) -> str | None:
+    """A warning if the data directory sits inside a cloud-synced folder,
+    else None."""
+    resolved = (data_dir or DATA_DIR).resolve()
+    sync_roots = [Path(os.environ[name]).resolve() for name in _SYNC_ENV_VARS if os.environ.get(name)]
+    inside_sync_root = any(root == resolved or root in resolved.parents for root in sync_roots)
+    folder_names = [part.lower() for part in resolved.parts]
+    looks_synced = any(name in part for part in folder_names for name in _SYNC_FOLDER_NAMES)
+    if not (inside_sync_root or looks_synced):
+        return None
+    return (
+        f"The data directory {resolved} is inside a cloud-synced folder. The cache "
+        "and correlation store are large and written in place, so syncing slows "
+        f"builds and can lock or corrupt the DuckDB file. Set {DATA_DIR_ENV_VAR} "
+        "(in the environment or .env) to a local folder outside it."
+    )
+
+
+DATA_DIR = _configured_data_dir()
 RAW_DIR = DATA_DIR / "raw"
 REGISTRY_DIR = DATA_DIR / "registry"
 MANIFEST_PATH = DATA_DIR / "manifest.json"
