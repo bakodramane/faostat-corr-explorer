@@ -12,6 +12,7 @@ from faostat_corr.access.fetcher import (
     BULK_INDEX_URL,
     RAW_COLUMNS,
     DuplicateRowsError,
+    UnsupportedBulkLayoutError,
     _normalize_flag_column,
     fetch_domain,
 )
@@ -439,3 +440,245 @@ def test_fetch_domain_bulk_flag_values_pass_through(monkeypatch):
     assert source == "bulk"
     assert "Flag" in result.columns
     assert set(result["Flag"]) == {"A"}
+
+
+# --- Non-standard bulk layouts ----------------------------------------------
+#
+# Headers below are copied from the real bulk files (checked 2026-11-08);
+# the rows are synthetic.
+
+
+def _csv(header: str, *rows: str) -> str:
+    return header + "\n" + "\n".join(rows) + "\n"
+
+
+WCAD_CSV = _csv(
+    "Area Code,Area Code (M49),Area,Item Code,Item,Element Code,Element,WCA Round code,"
+    "WCA Round,Census Year Code,Census Year,Unit,Value,Flag,Note",
+    '"2","\'004","Afghanistan","27002","Holdings","60850","Number","2000","2000",'
+    '"200203","2002/03","No","3044670.000000","A","n"',
+    '"3","\'008","Albania","27002","Holdings","60850","Number","2000","2000",'
+    '"1998","1998","No","466809.000000","A",',
+    '"3","\'008","Albania","27002","Holdings","60850","Number","2010","2010",'
+    '"2012","2012","No","324013.000000","A",',
+)
+
+TCLI_CSV = _csv(
+    "Area Code,Area Code (M49),Area,Item Code,Item Code (CPC),Item,Indicator Code,"
+    "Indicator,Year Code,Year,Unit,Value,Flag,Note",
+    '"2","\'004","Afghanistan","515","\'01341","Apples","501","Import dependency ratio",'
+    '"2010","2010","","0.130000","E",',
+    '"2","\'004","Afghanistan","515","\'01341","Apples","502","Self-sufficiency ratio",'
+    '"2010","2010","","0.870000","E",',
+)
+
+FA_CSV = _csv(
+    "Recipient Country Code,Recipient Country Code (M49),Recipient Country,Item Code,Item,"
+    "Element Code,Element,Year Code,Year,Unit,Value,Flag,Note",
+    '"2","\'004","Afghanistan","10109","Blended And Mix","500","Food aid received",'
+    '"1990","1990","t","1992.000000","X","WFP"',
+)
+
+AF_CSV = _csv(
+    "Area Code,Area Code (M49),Area,Indicator Code,Indicator,Degree Code,Degree,Sex Code,"
+    "Sex Code (SDG),Sex,Institution Code,Institution,Year Code,Year,Unit,Value,Flag,Note",
+    '"3","\'008","Albania","8100","Researchers (FTE)","100","Total","1","_T","Total",'
+    '"200","Government","2023","2023","No","291.400000","A",',
+    '"3","\'008","Albania","8100","Researchers (FTE)","100","Total","2","M","Male",'
+    '"200","Government","2023","2023","No","150.000000","A",',
+)
+
+ET_CSV = _csv(
+    "Area Code,Area Code (M49),Area,Months Code,Months,Element Code,Element,Year Code,Year,"
+    "Unit,Value,Flag",
+    '"2","\'004","Afghanistan","7001","January","7271","Temperature change","1961","1961",'
+    '"C","0.767000","E"',
+    '"2","\'004","Afghanistan","7002","February","7271","Temperature change","1961","1961",'
+    '"C","0.031000","E"',
+)
+
+PE_CSV = _csv(
+    "Area Code,Area Code (M49),Area,Element Code,Element,ISO Currency Code,Currency,"
+    "Year Code,Year,Months Code,Months,Unit,Value,Flag",
+    '"2","\'004","Afghanistan","LCU","Local currency units per USD","AFA","Afghani","1970",'
+    '"1970","7021","Annual value","","44.99","X"',
+    '"2","\'004","Afghanistan","LCU","Local currency units per USD","AFA","Afghani","1970",'
+    '"1970","7001","January","","38.69","X"',
+)
+
+OEA_CSV = _csv(
+    "Area Code,Area Code (M49),Area,Source Code,Source,Indicator Code,Indicator,Sex Code,"
+    "Sex,Element Code,Element,Year Code,Year,Unit,Value,Flag,Note",
+    '"2","\'004","Afghanistan","3044","FAO Model","21160","Employment in AFS","1","Total",'
+    '"6199","Value","2000","2000","1000 No","3253.94","E",',
+    '"2","\'004","Afghanistan","3021","ILO survey","21160","Employment in AFS","1","Total",'
+    '"6199","Value","2000","2000","1000 No","3100.00","X",',
+)
+
+SURVEY_CSV = _csv(
+    "Survey Code,Survey,Geographic Level Code,Geographic Level,Food Group Code,Food Group,"
+    "Indicator Code,Indicator,Element Code,Element,Unit,Value,Flag,Note",
+    '"004_2020","Afghanistan - 2020","10000","National","FG0","All food groups","3302",'
+    '"Energy apparent intake","6128A","Average","kcal/cap/d","2352.0","E",',
+)
+
+TRADE_MATRIX_CSV = _csv(
+    "Reporter Country Code,Reporter Country Code (M49),Reporter Countries,"
+    "Partner Country Code,Partner Country Code (M49),Partner Countries,Item Code,"
+    "Item Code (CPC),Item,Element Code,Element,Year Code,Year,Unit,Value,Flag",
+    '"2","\'004","Afghanistan","9","\'032","Argentina","341","\'21910.90","Cake",'
+    '"5610","Import quantity","2017","2017","t","463.11","A"',
+)
+
+DONOR_CSV = _csv(
+    "Donor Code,Donor Code (M49),Donor,Recipient Country Code,Recipient Country Code (M49),"
+    "Recipient Country,Item Code,Item,Element Code,Element,Purpose Code,Purpose,Year Code,"
+    "Year,Unit,Value,Flag,Note",
+    '"1033","\'F1033","CGIAR","5000","\'001","World","22040","Commitment","6110",'
+    '"Value US$","310","Agriculture","2022","2022","million USD","110.53","X",',
+)
+
+
+def _bulk(monkeypatch, domain_code: str, csv_text: str) -> pd.DataFrame:
+    _install_fake_bulk_requests(monkeypatch, domain_code=domain_code, csv_text=csv_text)
+    result, source = fetch_domain(FakeAuth(), domain_code, source="bulk")
+    assert source == "bulk"
+    assert list(result.columns) == RAW_COLUMNS
+    return result
+
+
+def test_bulk_wcad_maps_census_year_to_year_and_drops_wca_round(monkeypatch):
+    result = _bulk(monkeypatch, "WCAD", WCAD_CSV)
+
+    assert list(result["Year"]) == [2002, 1998, 2012]
+    assert list(result["Year Code"]) == ["200203", "1998", "2012"]
+    # One variable across both WCA rounds, not one per round.
+    assert set(result["Item Code"]) == {"27002"}
+    assert set(result["Element Code"]) == {"60850"}
+    assert list(result["Area Code"]) == ["2", "3", "3"]
+
+
+def test_bulk_wcad_refuses_a_census_year_collision(monkeypatch):
+    """Two censuses starting in the same year for one country would share a
+    key once Census Year becomes Year; that must fail, not be averaged."""
+    colliding = WCAD_CSV + (
+        '"3","\'008","Albania","27002","Holdings","60850","Number","2000","2000",'
+        '"199899","1998/99","No","1.0","A",\n'
+    )
+    with pytest.raises(ValueError, match="sharing a key"):
+        _bulk(monkeypatch, "WCAD", colliding)
+
+
+def test_bulk_indicator_takes_the_element_role_when_there_is_no_element(monkeypatch):
+    result = _bulk(monkeypatch, "TCLI", TCLI_CSV)
+
+    assert list(result["Element Code"]) == ["501", "502"]
+    assert list(result["Element"]) == ["Import dependency ratio", "Self-sufficiency ratio"]
+    assert set(result["Item Code"]) == {"515"}  # the CPC code column is ignored
+    assert set(result["Unit"]) == {""}  # a blank unit is "", not NaN
+
+
+def test_bulk_recipient_country_is_used_as_the_area(monkeypatch):
+    result = _bulk(monkeypatch, "FA", FA_CSV)
+
+    assert list(result["Area Code"]) == ["2"]
+    assert list(result["Area"]) == ["Afghanistan"]
+    assert list(result["Element Code"]) == ["500"]
+
+
+def test_bulk_extra_dimensions_fold_into_a_composite_item(monkeypatch):
+    result = _bulk(monkeypatch, "AF", AF_CSV)
+
+    assert list(result["Element Code"]) == ["8100", "8100"]
+    assert list(result["Item Code"]) == ["100|1|200", "100|2|200"]
+    assert list(result["Item"]) == ["Total | Total | Government", "Total | Male | Government"]
+
+
+def test_bulk_months_become_the_item(monkeypatch):
+    result = _bulk(monkeypatch, "ET", ET_CSV)
+
+    assert list(result["Element Code"]) == ["7271", "7271"]
+    assert list(result["Item Code"]) == ["7001", "7002"]
+    assert list(result["Item"]) == ["January", "February"]
+
+
+def test_bulk_iso_currency_code_pairs_with_currency_label(monkeypatch):
+    result = _bulk(monkeypatch, "PE", PE_CSV)
+
+    assert list(result["Element Code"]) == ["LCU", "LCU"]
+    assert list(result["Item Code"]) == ["AFA|7021", "AFA|7001"]
+    assert list(result["Item"]) == ["Afghani | Annual value", "Afghani | January"]
+
+
+def test_bulk_indicator_leads_the_item_when_element_is_present(monkeypatch):
+    result = _bulk(monkeypatch, "OEA", OEA_CSV)
+
+    assert list(result["Element Code"]) == ["6199", "6199"]
+    assert list(result["Item Code"]) == ["21160|3044|1", "21160|3021|1"]
+    assert result["Item"].iloc[0] == "Employment in AFS | FAO Model | Total"
+
+
+def test_bulk_standard_layout_with_an_extra_dimension_keeps_item_and_warns(monkeypatch, caplog):
+    """CP/PP (Months), GCE etc. (Source): unchanged mapping, matching the
+    API path, but the averaging over the extra column is logged."""
+    csv_text = _csv(
+        "Area Code,Area Code (M49),Area,Item Code,Item,Element Code,Element,Months Code,"
+        "Months,Year Code,Year,Unit,Value,Flag",
+        '"2","\'004","Afghanistan","23013","CPI","6125","Value","7001","January","2010",'
+        '"2010","","100.0","X"',
+        '"2","\'004","Afghanistan","23013","CPI","6125","Value","7002","February","2010",'
+        '"2010","","101.0","X"',
+    )
+    with caplog.at_level(logging.WARNING):
+        result = _bulk(monkeypatch, "CP", csv_text)
+
+    assert set(result["Item Code"]) == {"23013"}
+    assert set(result["Unit"]) == {""}
+    assert "['Months Code']" in caplog.text
+
+
+@pytest.mark.parametrize("domain_code", ["FDIQ", "HCES", "HS", "MDDW", "RLIS"])
+def test_bulk_survey_domains_fail_with_a_clear_message(monkeypatch, domain_code):
+    with pytest.raises(UnsupportedBulkLayoutError, match=rf"'{domain_code}' is a survey table"):
+        _bulk(monkeypatch, domain_code, SURVEY_CSV)
+
+
+@pytest.mark.parametrize(
+    ("domain_code", "csv_text"),
+    [
+        ("TM", TRADE_MATRIX_CSV),
+        ("RFM", TRADE_MATRIX_CSV),
+        ("FT", TRADE_MATRIX_CSV),
+        ("EA", DONOR_CSV),
+    ],
+)
+def test_bulk_bilateral_domains_fail_with_a_clear_message(monkeypatch, domain_code, csv_text):
+    with pytest.raises(UnsupportedBulkLayoutError, match=rf"'{domain_code}' is a bilateral table"):
+        _bulk(monkeypatch, domain_code, csv_text)
+
+
+def test_bulk_layout_without_a_year_column_fails_with_a_clear_message(monkeypatch):
+    csv_text = _csv(
+        "Area Code,Area,Item Code,Item,Element Code,Element,Unit,Value,Flag",
+        '"2","Afghanistan","1","x","2","y","t","1.0","A"',
+    )
+    with pytest.raises(UnsupportedBulkLayoutError, match="has no year column"):
+        _bulk(monkeypatch, "XX", csv_text)
+
+
+def test_bulk_unsupported_layout_is_reported_by_build_without_crashing(monkeypatch, caplog):
+    """The CLI's per-domain error handling logs the explicit reason and
+    caches nothing."""
+    from faostat_corr import cli
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("an unsupported domain must not be cached")
+
+    _install_fake_bulk_requests(monkeypatch, domain_code="TM", csv_text=TRADE_MATRIX_CSV)
+    monkeypatch.setattr(cli, "AuthManager", FakeAuth)
+    monkeypatch.setattr(cli, "save_raw", fail_if_called)
+
+    with caplog.at_level(logging.ERROR):
+        cli.build(["TM"], source="bulk")
+
+    assert "'TM' is a bilateral table" in caplog.text
