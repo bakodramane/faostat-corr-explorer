@@ -10,6 +10,8 @@ from faostat_corr.engine.significance import (
 )
 
 DEFAULT_MIN_OVERLAP = 30
+# Size of each float64 copy masked_pearson_cross makes of a chunk of `b`.
+DEFAULT_CHUNK_BYTES = 256 * 2**20
 
 
 def _zero_filled(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -19,7 +21,10 @@ def _zero_filled(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def masked_pearson_cross(
-    a: np.ndarray, b: np.ndarray, min_overlap: int = DEFAULT_MIN_OVERLAP
+    a: np.ndarray,
+    b: np.ndarray,
+    min_overlap: int = DEFAULT_MIN_OVERLAP,
+    chunk_bytes: int = DEFAULT_CHUNK_BYTES,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Pairwise-complete Pearson r and overlap n between every column of `a`
     and every column of `b` (shape (a.shape[1], b.shape[1])), via the masked
@@ -55,24 +60,41 @@ def masked_pearson_cross(
     otherwise slip past the min_overlap check and out of the [-1, 1] range.
     """
     xa, ma = _zero_filled(a)
-    xb, mb = _zero_filled(b)
-    xa, ma, xb, mb = (arr.astype(np.float64) for arr in (xa, ma, xb, mb))
+    xa, ma = xa.astype(np.float64), ma.astype(np.float64)
+    xaa = xa * xa
 
-    n = ma.T @ mb
-    sa = xa.T @ mb
-    sb = ma.T @ xb
-    saa = (xa * xa).T @ mb
-    sbb = ma.T @ (xb * xb)
-    sab = xa.T @ xb
+    # `b` is taken a chunk of columns at a time, so its float64 copies cover
+    # one chunk (about chunk_bytes each) rather than the whole matrix: at
+    # full-catalogue scale (35,000 rows x 22,000 columns) a whole-matrix
+    # float64 copy is 6 GB, and four of them were made for every block.
+    # Each output column depends only on its own column of `b`, so chunking
+    # changes memory, not the arithmetic.
+    n_rows, n_cols = b.shape
+    chunk = max(1, int(chunk_bytes // (8 * max(n_rows, 1))))
+    r_out = np.empty((a.shape[1], n_cols), dtype=np.float32)
+    n_out = np.empty((a.shape[1], n_cols), dtype=np.float32)
+    for start in range(0, n_cols, chunk):
+        end = min(start + chunk, n_cols)
+        xb, mb = _zero_filled(b[:, start:end])
+        xb, mb = xb.astype(np.float64), mb.astype(np.float64)
 
-    with np.errstate(invalid="ignore", divide="ignore"):
-        num = n * sab - sa * sb
-        den_sq = (n * saa - sa**2) * (n * sbb - sb**2)
-        r = num / np.sqrt(den_sq)
+        n = ma.T @ mb
+        sa = xa.T @ mb
+        sb = ma.T @ xb
+        saa = xaa.T @ mb
+        sbb = ma.T @ (xb * xb)
+        sab = xa.T @ xb
 
-    r[den_sq <= 0] = np.nan
-    r[n < min_overlap] = np.nan
-    return np.clip(r, -1.0, 1.0).astype(np.float32), n.astype(np.float32)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            num = n * sab - sa * sb
+            den_sq = (n * saa - sa**2) * (n * sbb - sb**2)
+            r = num / np.sqrt(den_sq)
+
+        r[den_sq <= 0] = np.nan
+        r[n < min_overlap] = np.nan
+        r_out[:, start:end] = np.clip(r, -1.0, 1.0)
+        n_out[:, start:end] = n
+    return r_out, n_out
 
 
 def masked_pearson(

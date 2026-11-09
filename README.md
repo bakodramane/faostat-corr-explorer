@@ -129,6 +129,8 @@ Copy-Item .env.example .env
 
 Set `FAOSTAT_USERNAME` and `FAOSTAT_PASSWORD` (or `FAOSTAT_TOKEN`). If the password contains a `$`, wrap the value in single quotes so it is read literally. The `.env` file is gitignored and is never committed.
 
+The data cache and correlation store are written to `./data` by default. If the repository sits inside OneDrive, SharePoint, Dropbox or Google Drive, set `FAOSTAT_CORR_DATA_DIR` in `.env` to a local folder outside it (for example `FAOSTAT_CORR_DATA_DIR=C:\faostat-corr-data`). A large cache syncs constantly there, and a synced folder can lock or corrupt the DuckDB store while it is being written. `build`, `refresh` and `correlate` print a warning when the data directory looks like a synced folder.
+
 ## Usage
 
 Run all commands through the virtual environment's interpreter. On Windows, `.venv\Scripts\python.exe`; on macOS or Linux, `.venv/bin/python`. Installing the package also puts a `faostat-corr` console script on the environment's `PATH`.
@@ -224,6 +226,27 @@ FAOSTAT data is provided under FAO's statistical database Terms of Use, which go
 - The DuckDB correlation store is single-writer. Stop the dashboard before running `correlate`, so the store is not held open by two processes at once.
 - A first full QCL build fetches several million rows and takes several minutes; subsequent runs use the cache.
 - On Windows, prefer `.venv\Scripts\<tool>.exe` over the bare command for every project tool, which removes an entire class of "not recognised" errors when more than one Python is installed.
+
+### Running on the full FAOSTAT database
+
+Measured on a laptop (HP EliteBook 840 G11, Intel Core Ultra 5 125U, 32 GB RAM) with every domain the bulk files can feed into the country-year panel, 49 domains in all:
+
+| Step | Time | Peak memory |
+|---|---|---|
+| Cache the bulk files (about 1 GB download, 400 MB of parquet) | 6 min | 5 GB |
+| `correlate`: load all 49 domains, one at a time | 2 min | |
+| transform, winsorise, standardise | 1 min | 15 GB |
+| top-50 correlations for 20,727 variables (81 blocks, 7 BLAS threads) | 49 min | 16 GB |
+
+That is 35,084 country-years x 22,409 variables (3.1 GB as float32), giving 955,315 stored pairs (`logdiff`, Pearson, aggregates excluded, default thresholds). Each further transform/method configuration costs about the same again.
+
+Things to know at this scale:
+
+- **Leave out domains that aren't a country-year panel.** The detailed trade matrix (TM), fertiliser and forestry trade flows (RFM, FT) and development flows (EA) have a partner or donor dimension that the wide matrix would average away, and the survey-based domains (FDIQ, HCES, HS, MDDW, RLIS) have no year. Domains with an extra breakdown (months, sex, source, ...) are averaged over it.
+- **Projections double the matrix height.** Annual population (OA, to 2100) and the emissions domains (GT, GLE, GCE, to 2050) add about 18,000 future country-years that no other domain has. They don't change any coefficient, but `--year-to 2025` roughly halves the rows, and with them the build time.
+- **Overlap is often thin.** The median stored pair rests on 46 shared cells. Consider a higher `--min-overlap` for a full-catalogue build.
+- **Threads matter.** Keep the default (`--threads`, half the logical CPUs). numpy's own default ran this kernel about 4x slower on the laptop above.
+- **Plug the laptop in and close other memory-heavy apps.** The build peaked at 16 GB; on a 16 GB machine, use a smaller `--block-size` or a cloud machine.
 
 ### Running a shared team instance
 

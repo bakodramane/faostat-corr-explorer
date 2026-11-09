@@ -30,10 +30,21 @@ def build_variable_registry(raw: pd.DataFrame) -> pd.DataFrame:
     registry["variable_id"] = list(
         zip(registry["domain_code"], registry["element_code"], registry["item_code"])
     )
-    registry["label"] = (
-        registry["element"] + " - " + registry["item"] + " (" + registry["unit"] + ")"
-    )
+    registry["label"] = [
+        _variable_label(element, item, unit)
+        for element, item, unit in zip(registry["element"], registry["item"], registry["unit"])
+    ]
     return registry
+
+
+def _variable_label(element, item, unit) -> str:
+    """"Element - Item (unit)", leaving out the unit where a domain has none
+    (index domains such as QI and TI carry no Unit at all, and some others
+    leave it blank for some rows) rather than producing a missing label."""
+    label = f"{element} - {item}"
+    if pd.notna(unit) and str(unit).strip():
+        label += f" ({unit})"
+    return label
 
 
 def build_area_registry(area_codes: pd.DataFrame) -> pd.DataFrame:

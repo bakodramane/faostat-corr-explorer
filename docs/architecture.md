@@ -204,6 +204,8 @@ This is fully vectorised and fast. **Correlate-against-one** is the single-vecto
 - A 20,000-column `float32` matrix ≈ 1 GB — loads on a workstation; one-vs-all is a matrix–vector product.
 - A full 20,000² result ≈ 1.6 GB — borderline but feasible; 50,000² needs blocking. Hence top-K persistence for the leaderboard and on-demand one-vs-all for the explorer.
 - The float64 accumulation above roughly doubles the transient peak of one block's own intermediate products during that step specifically (`block_size * n_vars * 8 bytes`, not `* 4`), not the stored top-K result or the input matrix, both of which are unaffected.
+- The float64 copies of the right-hand matrix are made one column chunk at a time (`chunk_bytes`, default 256 MB per copy), never for the whole matrix at once.
+- Measured at full-catalogue scale (49 domains, 35,084 country-years x 22,409 variables, 3.1 GB float32): the per-domain load (§6.3) peaks at about 6 GB, the transform/standardise step at 15 GB (several full-size copies held at once), and the blocked top-K at 16 GB, in 52 minutes on a 12-core laptop with 7 BLAS threads. See the README's "Running on the full FAOSTAT database".
 
 ---
 
@@ -279,6 +281,8 @@ flowchart TB
 
 ### 6.3 Transform layer
 Reshapes long data to the wide observation matrix, applies aggregate-area and coverage filters, then applies the selected transform, optional winsorisation (§3.1), and standardisation.
+
+A multi-domain scope is assembled one domain at a time (`transform.scope.build_scope`): each domain's cached rows are loaded, row-filtered (aggregates, area and year scope, flags) and pivoted, then released, and the per-domain matrices are joined on (area, year). Variable coverage is applied afterwards against the (area, year) grid of the whole filtered scope, as `filter_by_variable_coverage` defines it. The result is identical to filtering and pivoting the concatenation of all domains, but peak memory follows the largest single domain. The pivot itself factorises (area, year) and (domain, element, item) into integer codes and scatters values into a preallocated float32 matrix, rather than building a Python tuple per row for `pivot_table`.
 
 ### 6.4 Correlation engine
 Implements §4.2 for Pearson and Spearman, the one-vs-all fast path for the explorer, and the blocked top-K builder for the leaderboard, which also classifies and (by default) excludes pairs related by definition (§3.6). Results are keyed by a hash of `(scope, transform, method, winsorisation limit, mechanical-pair setting, year/area scope, thresholds)` so a given configuration is computed once and cached; each build additionally records the data vintage and mechanical setting it was computed from (§3.7), checked separately from the hash before a cache hit is trusted. The one-vs-all path also computes overlap diagnostics, uncertainty (§3.8), gap-coverage (§3.9), and (v0.4.0) per-country correlation spread (§3.13) for the explorer's ranked list, and can run against a lagged candidate matrix (§3.14). `engine.backtest` (§3.11) and `engine.residuals` (§3.12) are separate, pair-scoped modules for the detail panel rather than part of this ranking path.

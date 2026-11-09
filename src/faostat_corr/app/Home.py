@@ -23,7 +23,7 @@ from faostat_corr.app.plotting import (
     residual_highlighted_scatter,
     scatter_dataframe,
 )
-from faostat_corr.app.rebuild import rebuild_pair_series, rebuild_standardized_matrix
+from faostat_corr.app.rebuild import rebuild_pair_series, transform_values
 from faostat_corr.engine.backtest import DEFAULT_SEED as BACKTEST_SEED
 from faostat_corr.engine.backtest import HOLDOUT_SCHEMES as BACKTEST_HOLDOUT_SCHEMES
 from faostat_corr.engine.backtest import run_backtest
@@ -42,27 +42,22 @@ from faostat_corr.engine.country_spread import (
 from faostat_corr.engine.coverage import gap_coverage
 from faostat_corr.engine.relationships import build_relationship_lookup, classify_pair
 from faostat_corr.engine.residuals import compute_residuals
+from faostat_corr.engine.threads import limit_blas_threads
 from faostat_corr.storage.cache import (
     DEFAULT_DOMAIN,
     domain_manifest_entry,
     list_cached_domains,
-    load_area_registry_multi,
-    load_raw_multi,
 )
-from faostat_corr.storage.registry import build_variable_registry
 from faostat_corr.transform.filters import (
     DEFAULT_MIN_VARIABLE_COVERAGE,
     area_codes_for_group,
-    exclude_aggregate_areas,
-    filter_by_area_codes,
-    filter_by_variable_coverage,
-    filter_by_year_range,
     list_area_groups,
     read_area_codes_csv,
 )
-from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER, FLAG_FILTERS, filter_by_flag
+from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER, FLAG_FILTERS
+from faostat_corr.transform.scope import Scope, build_scope
+from faostat_corr.transform.standardize import standardize_columns
 from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORMS, lag_matrix
-from faostat_corr.transform.wide import build_official_matrix, build_wide_matrix
 
 METHODS = ("pearson", "spearman")
 STALE_WARNING_HOURS = 24.0
@@ -71,6 +66,9 @@ ANY_ELEMENT = "(all elements)"
 # Read once at import time (review item B6): the installed package doesn't
 # change mid-session, so there's no reason to re-read it on every rerun.
 export_package_version = package_version()
+# See engine.threads: numpy's default thread count can be several times
+# slower on laptops with mixed performance/efficiency cores.
+limit_blas_threads()
 
 st.set_page_config(page_title="FAOSTAT Correlation Explorer", layout="wide")
 st.title("FAOSTAT Correlation Explorer")
@@ -81,7 +79,15 @@ st.caption(
 )
 
 
-def _load_raw(
+# st.cache_resource (review item B2), not st.cache_data: a multi-domain
+# matrix can reach hundreds of megabytes, and cache_resource returns the
+# same object to every caller rather than cache_data's default deep copy on
+# every cache hit. One entry holds the filtered raw-levels matrix, its
+# registry and its official-flag matrix, so the selected domains are read
+# from disk once per scope rather than once per use, and one
+# domain at a time (transform.scope.build_scope).
+@st.cache_resource(show_spinner="Loading the selected domains...")
+def _scope(
     domains: list[str],
     exclude_aggregates: bool,
     min_variable_coverage: float,
@@ -89,14 +95,18 @@ def _load_raw(
     year_to: int | None = None,
     area_codes: tuple[str, ...] | None = None,
     flag_filter: str = DEFAULT_FLAG_FILTER,
-) -> pd.DataFrame:
-    raw = load_raw_multi(domains)
-    if exclude_aggregates:
-        raw = exclude_aggregate_areas(raw, load_area_registry_multi(domains))
-    raw = filter_by_area_codes(raw, area_codes)
-    raw = filter_by_year_range(raw, year_from, year_to)
-    raw = filter_by_flag(raw, flag_filter)
-    return filter_by_variable_coverage(raw, min_variable_coverage)
+) -> Scope:
+    return build_scope(
+        domains,
+        exclude_aggregates=exclude_aggregates,
+        min_variable_coverage=min_variable_coverage,
+        year_from=year_from,
+        year_to=year_to,
+        area_codes=area_codes,
+        flag_filter=flag_filter,
+        with_registry=True,
+        with_official=True,
+    )
 
 
 @st.cache_data(show_spinner="Loading the variable registry...")
@@ -109,26 +119,15 @@ def _registry(
     area_codes: tuple[str, ...] | None = None,
     flag_filter: str = DEFAULT_FLAG_FILTER,
 ) -> pd.DataFrame:
-    return build_variable_registry(
-        _load_raw(
-            domains,
-            exclude_aggregates,
-            min_variable_coverage,
-            year_from,
-            year_to,
-            area_codes,
-            flag_filter,
-        )
-    )
+    return _scope(
+        domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes, flag_filter
+    ).registry
 
 
-# st.cache_resource (review item B2), not st.cache_data: a multi-domain
-# matrix can reach hundreds of megabytes, and cache_resource returns the
-# same object to every caller rather than cache_data's default deep copy on
-# every cache hit - the whole point of caching this at all is to make
-# switching the target variable fast without re-running load -> filter ->
-# transform -> winsorize -> standardise on every rerun.
-@st.cache_resource(show_spinner="Loading, transforming, and standardising the selected domains...")
+# Cached separately from _scope so that switching the target variable
+# doesn't re-run transform -> winsorize -> standardise on every rerun, and
+# switching the transform doesn't reload the data.
+@st.cache_resource(show_spinner="Transforming and standardising the selected domains...")
 def _standardized_matrix(
     domains: list[str],
     exclude_aggregates: bool,
@@ -141,21 +140,18 @@ def _standardized_matrix(
     area_codes: tuple[str, ...] | None = None,
     flag_filter: str = DEFAULT_FLAG_FILTER,
 ):
-    return rebuild_standardized_matrix(
-        domains,
-        exclude_aggregates=exclude_aggregates,
-        min_variable_coverage=min_variable_coverage,
-        transform=transform,
-        method=method,
-        winsorize=winsorize,
-        year_from=year_from,
-        year_to=year_to,
-        area_codes=list(area_codes) if area_codes else None,
-        flag_filter=flag_filter,
+    """The same pipeline as app.rebuild.rebuild_standardized_matrix, from
+    the cached _scope rather than a fresh load."""
+    wide = _scope(
+        domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes, flag_filter
+    ).wide
+    transformed = transform_values(
+        wide.values, wide.observation_keys, transform=transform, method=method, winsorize=winsorize
     )
+    standardized, kept_variables = standardize_columns(transformed, wide.variables)
+    return standardized, kept_variables, wide.observation_keys
 
 
-@st.cache_resource(show_spinner="Loading raw levels for gap-coverage scoring...")
 def _raw_matrix(
     domains: list[str],
     exclude_aggregates: bool,
@@ -179,20 +175,12 @@ def _raw_matrix(
     Also returns the cell-aligned official-flag indicator
     (transform.wide.build_official_matrix, review item A1) for
     official_share_one_vs_all - built alongside the wide matrix, from the
-    same filtered raw DataFrame, rather than as a separate cache entry,
-    since it must share the wide matrix's exact missingness pattern."""
-    filtered = _load_raw(
-        domains,
-        exclude_aggregates,
-        min_variable_coverage,
-        year_from,
-        year_to,
-        area_codes,
-        flag_filter,
+    same filtered raw data, since it must share the wide matrix's exact
+    missingness pattern."""
+    scope = _scope(
+        domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes, flag_filter
     )
-    wide = build_wide_matrix(filtered)
-    official = build_official_matrix(filtered, wide)
-    return wide, official
+    return scope.wide, scope.official
 
 
 cached_domains = list_cached_domains()

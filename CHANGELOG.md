@@ -4,6 +4,17 @@ All notable changes to this project are recorded here. Versions follow [Semantic
 
 ## Unreleased
 
+### Changed - full-catalogue scale
+
+No coefficients change: every build path gives bit-identical matrices to before (pinned by `tests/test_scope.py` against the previous concatenate-then-`pivot_table` pipeline).
+
+- **Multi-domain scopes are loaded one domain at a time.** `transform.scope.build_scope` loads, filters and pivots each cached domain on its own, releases its raw rows, and joins the per-domain matrices on (area, year). Variable coverage is still measured against the whole scope's (area, year) grid, as before. `cli.correlate`, `app.rebuild.rebuild_transformed_matrix`, `rebuild_pair_series` and the explorer page all use it, so peak memory follows the largest single domain rather than the sum of all of them. The explorer page also reads the selected domains from disk once per scope, not three times.
+- **`build_wide_matrix` / `build_official_matrix` factorise keys into integer codes** instead of building one Python tuple per row and calling `pivot_table`. Same output, same order, much less memory.
+- **The correlation kernel takes the matrix in column chunks.** `masked_pearson_cross` used to make four float64 copies of the *whole* matrix for every block of source variables: about 25 GB at full-catalogue scale (35,000 country-years x 22,000 variables). It now converts about 256 MB of columns at a time (`chunk_bytes`). Each output column depends only on its own input column, and the results were bit-identical in testing.
+- **BLAS threads are capped at half the logical CPUs by default** (`engine.threads`, via the new `threadpoolctl` dependency). On a laptop with performance and efficiency cores, numpy's default (one thread per logical CPU) ran the top-K kernel about 4x slower. Use `correlate --threads N` or `FAOSTAT_CORR_THREADS` to choose; 0 keeps the library default; an explicit `OPENBLAS_NUM_THREADS`/`OMP_NUM_THREADS`/`MKL_NUM_THREADS` is respected.
+- **Variable labels no longer go missing when a domain has no unit.** Index domains (QI, TI) carry no `Unit` at all, which read back as an all-missing numeric column and made building their registry fail; CP, PP, CS, IC, IG and SDGB leave some units blank, which gave those variables a missing label. A label is now `Element - Item (unit)`, without the parenthesis when there is no unit.
+- **The data directory is configurable** with `FAOSTAT_CORR_DATA_DIR` (environment or `.env`; default `./data` as before). `build`, `refresh` and `correlate` warn when it sits inside OneDrive, SharePoint, Dropbox, Google Drive or iCloud.
+
 ### Fixed
 
 - **`--source bulk` now handles FAOSTAT bulk files that don't use the Area / Element / Item / Year layout.** Checked against the live bulk index on 2026-11-08, 20 of 69 domains use other columns, and all 20 failed with a bare `KeyError`, including `WCAD`, the default domain. `access.fetcher._normalize_bulk_layout` now maps each layout onto the standard columns:
