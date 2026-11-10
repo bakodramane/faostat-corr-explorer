@@ -15,6 +15,7 @@ from faostat_corr.app.export import (
 )
 from faostat_corr.app.plotting import exact_spearman, recompute_r_n, scatter_dataframe
 from faostat_corr.app.rebuild import rebuild_pair_series
+from faostat_corr.domains import domain_help, domain_label
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP
 from faostat_corr.storage.cache import DEFAULT_DOMAIN, domain_manifest_entry, load_raw_multi
 from faostat_corr.storage.correlation_store import leaderboard, list_configs, open_store
@@ -247,8 +248,13 @@ config_choice = st.sidebar.selectbox(
 active_config = configs.iloc[config_choice]
 config_hash = active_config["config_hash"]
 
-domain_a = st.sidebar.selectbox("Source domain", [ANY, *domains])
-domain_b = st.sidebar.selectbox("Target domain", [ANY, *domains])
+domains_help = domain_help(domains) or None
+domain_a = st.sidebar.selectbox(
+    "Source domain", [ANY, *domains], format_func=domain_label, help=domains_help
+)
+domain_b = st.sidebar.selectbox(
+    "Target domain", [ANY, *domains], format_func=domain_label, help=domains_help
+)
 min_overlap = st.sidebar.number_input(
     "Minimum shared observations (min_overlap)",
     min_value=0,
