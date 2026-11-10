@@ -24,6 +24,7 @@ from faostat_corr.app.plotting import (
     scatter_dataframe,
 )
 from faostat_corr.app.rebuild import rebuild_pair_series, transform_values
+from faostat_corr.domains import domain_help, domain_label
 from faostat_corr.engine.backtest import DEFAULT_SEED as BACKTEST_SEED
 from faostat_corr.engine.backtest import HOLDOUT_SCHEMES as BACKTEST_HOLDOUT_SCHEMES
 from faostat_corr.engine.backtest import run_backtest
@@ -194,7 +195,11 @@ if not cached_domains:
 st.sidebar.header("Scope")
 default_domains = [DEFAULT_DOMAIN] if DEFAULT_DOMAIN in cached_domains else cached_domains[:1]
 domains = st.sidebar.multiselect(
-    "Domains to include (cross-domain scope)", cached_domains, default=default_domains
+    "Domains to include (cross-domain scope)",
+    cached_domains,
+    default=default_domains,
+    format_func=domain_label,
+    help=domain_help(cached_domains) or None,
 )
 if not domains:
     st.warning("Select at least one domain to explore.")
@@ -413,7 +418,12 @@ relationship_lookup = build_relationship_lookup(registry)
 
 st.subheader("Find a target variable")
 filter_cols = st.columns(3)
-filter_domain = filter_cols[0].selectbox("Domain", [ANY_DOMAIN, *domains])
+filter_domain = filter_cols[0].selectbox(
+    "Domain",
+    [ANY_DOMAIN, *domains],
+    format_func=domain_label,
+    help=domain_help(domains) or None,
+)
 elements_available = sorted(
     {element_lookup.get(v, "") for v in standardized_variables} - {""}
 )

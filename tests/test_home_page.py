@@ -284,6 +284,9 @@ def test_home_page_defaults_to_wcad_when_cached(monkeypatch, tmp_path):
     assert not at.exception
     domain_multiselect = next(ms for ms in at.multiselect if "Domains" in ms.label)
     assert domain_multiselect.value == [DEFAULT_DOMAIN]
+    # Options carry a short description beside the code, for users who
+    # don't know every FAOSTAT domain code.
+    assert "WCAD – World Census of Agriculture" in domain_multiselect.options
 
 
 def test_home_page_element_filter_narrows_target_picker(monkeypatch, tmp_path):

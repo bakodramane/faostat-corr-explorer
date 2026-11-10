@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. Versions follow [Semantic
 
 ## Unreleased
 
+### Added - domain descriptions
+
+- **Domain drop-downs show a short name beside each code**, e.g. `QCL – Crops and livestock products`, on the explorer (scope and target filter), Leaderboard (source and target) and Heatmap pages. Each drop-down's tooltip gives the longer description and thematic group (Production, Trade, Food balances and so on) for the domains it offers. The catalogue lives in `faostat_corr.domains` and covers about 70 current and archived FAOSTAT domains; a code it doesn't list is shown on its own, as before. Selected values are still plain codes, so saved configurations and exports are unchanged.
+
 ### Changed - full-catalogue scale
 
 No coefficients change: every build path gives bit-identical matrices to before (pinned by `tests/test_scope.py` against the previous concatenate-then-`pivot_table` pipeline).

@@ -20,6 +20,7 @@ from faostat_corr.app.plotting import (
     heatmap_dataframe,
 )
 from faostat_corr.app.rebuild import rebuild_transformed_matrix
+from faostat_corr.domains import domain_help, domain_label
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, masked_pearson
 from faostat_corr.storage.cache import (
     DEFAULT_DOMAIN,
@@ -115,7 +116,13 @@ if not domains:
     st.stop()
 
 default_domain_index = domains.index(DEFAULT_DOMAIN) if DEFAULT_DOMAIN in domains else 0
-domain = st.selectbox("Domain", domains, index=default_domain_index)
+domain = st.selectbox(
+    "Domain",
+    domains,
+    index=default_domain_index,
+    format_func=domain_label,
+    help=domain_help(domains) or None,
+)
 
 st.sidebar.header("Configuration")
 transform = st.sidebar.selectbox("Transform", TRANSFORMS, index=TRANSFORMS.index("logdiff"))
