@@ -4,6 +4,13 @@ All notable changes to this project are recorded here. Versions follow [Semantic
 
 ## Unreleased
 
+### Fixed - correlation builds are atomic
+
+- **A `correlate` build is committed in one DuckDB transaction.** Before, `correlate` deleted the previous rows for a configuration up front and wrote each top-K block separately, and `has_config` treated *any* matching row as a finished build. An interruption after the first block (66 rows replaced by 13 on the synthetic QCL + TCL set, block size 2) was therefore skipped by a normal retry, because the data vintage matched. Now the deletion, every block insert and a per-configuration completion record (config hash, data vintage, build time, row count: new `correlation_builds` table) commit together, or roll back together on any exception including Ctrl-C. A failed first build leaves nothing and retries from scratch; a failed forced or stale-vintage rebuild leaves the previous rows and provenance exactly as they were. Block streaming is unchanged, and so are config hashes, row contents and exports. Other configurations in the store are never touched.
+- **A successful build that yields zero rows is now a finished build.** It used to look absent and was recomputed on every run; its completion record makes an unchanged retry skip it.
+- **The store connection is closed on a skip, a success and a failure.**
+- **Older stores stay readable.** A store from before this change gains the empty `correlation_builds` table when opened; its configurations are reported as `legacy` (rows present, no completion record) and are used as-is, as every earlier version did. Whether such a build was ever interrupted can't be established afterwards. To make one provably complete, rebuild it: `faostat-corr correlate <same options> --force` replaces its rows and writes the record. A legacy build whose stored vintage no longer matches the cache still rebuilds automatically, as before.
+
 ### Added - domain descriptions
 
 - **Domain drop-downs show a short name beside each code**, e.g. `QCL – Crops and livestock products`, on the explorer (scope and target filter), Leaderboard (source and target) and Heatmap pages. Each drop-down's tooltip gives the longer description and thematic group (Production, Trade, Food balances and so on) for the domains it offers. The catalogue lives in `faostat_corr.domains` and covers about 70 current and archived FAOSTAT domains; a code it doesn't list is shown on its own, as before. Selected values are still plain codes, so saved configurations and exports are unchanged.

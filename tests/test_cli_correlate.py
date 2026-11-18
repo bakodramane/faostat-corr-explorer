@@ -400,3 +400,286 @@ def test_omitted_domain_defaults_to_world_census_of_agriculture(monkeypatch, com
 
     assert DEFAULT_DOMAIN == "WCAD"
     assert captured["domains"] == [DEFAULT_DOMAIN]
+
+
+# --- atomic builds (reliability) -------------------------------------------
+
+
+def _multi_domain_raw(domain: str, elements: list[str], seed: int) -> pd.DataFrame:
+    """A synthetic QCL- or TCL-like domain with several variables, so that a
+    small block_size streams several blocks."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    rows = []
+    for area_code in range(1, 9):
+        base = rng.normal(size=len(elements))
+        for year in range(2000, 2012):
+            for j, element in enumerate(elements):
+                value = 100 + 5 * base[j] * (year - 2000) + rng.normal() * 3 + area_code
+                rows.append(
+                    [
+                        domain, domain, str(area_code), f"Area {area_code}",
+                        element, f"Element {element}", "15", "Wheat", str(year), year, "t",
+                        value,
+                    ]
+                )
+    return pd.DataFrame(rows, columns=RAW_COLUMNS)
+
+
+def _seed_two_domains(monkeypatch, tmp_path):
+    _patch_data_dir(monkeypatch, tmp_path)
+    area_codes = pd.DataFrame(
+        {
+            "code": [str(i) for i in range(1, 9)],
+            "label": [f"Area {i}" for i in range(1, 9)],
+            "aggregate_type": ["0"] * 8,
+        }
+    )
+    for domain, elements, seed in (
+        ("QCL", ["5510", "5312", "5320", "5419"], 1),
+        ("TCL", ["5610", "5622", "5910"], 2),
+    ):
+        save_raw(domain, _multi_domain_raw(domain, elements, seed), source="api")
+        save_area_registry(domain, build_area_registry(area_codes))
+    return _patch_correlation_store_for_cli(monkeypatch, tmp_path)
+
+
+def _stored(store_path, config_hash=None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(rows, completion records) as they are on disk, via a fresh connection."""
+    conn = correlation_store_module.open_store(store_path)
+    try:
+        where = "" if config_hash is None else f" WHERE config_hash = '{config_hash}'"
+        rows = conn.execute(
+            f"SELECT * FROM correlations{where} ORDER BY config_hash, var_a, var_b"
+        ).fetchdf()
+        builds = conn.execute(
+            f"SELECT * FROM correlation_builds{where} ORDER BY config_hash"
+        ).fetchdf()
+        return rows, builds
+    finally:
+        conn.close()
+
+
+def _run_two_domain(**overrides) -> None:
+    kwargs = dict(domains=["QCL", "TCL"], block_size=2, top_k=50, min_overlap=5, mechanical="exclude")
+    kwargs.update(overrides)
+    _run_correlate(**kwargs)
+
+
+class _Interrupted(RuntimeError):
+    pass
+
+
+def _fail_after_first_block(monkeypatch):
+    """Let exactly one block be persisted, then fail the build."""
+    real_write = cli.write_topk_block
+    calls = {"n": 0}
+
+    def flaky(*args, **kwargs):
+        written = real_write(*args, **kwargs)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _Interrupted("simulated interruption after the first persisted block")
+        return written
+
+    monkeypatch.setattr(cli, "write_topk_block", flaky)
+    return calls
+
+
+def _config_hash_of(store_path) -> str:
+    rows, _ = _stored(store_path)
+    return rows["config_hash"].iloc[0]
+
+
+def test_interrupted_initial_build_leaves_nothing_and_retries_to_the_full_result(monkeypatch, tmp_path):
+    """The reproduced failure: an interruption after the first persisted
+    block used to leave a partial config that a normal retry then skipped
+    (the vintage matched). Now the whole build rolls back, and the retry
+    produces the same rows an uninterrupted build does."""
+    store_path = _seed_two_domains(monkeypatch, tmp_path)
+
+    # Reference: what an uninterrupted build writes.
+    _run_two_domain()
+    reference_rows, reference_builds = _stored(store_path)
+    assert len(reference_rows) > 10
+    assert reference_builds["row_count"].iloc[0] == len(reference_rows)
+    store_path.unlink()
+
+    real_write = cli.write_topk_block
+    calls = _fail_after_first_block(monkeypatch)
+    with pytest.raises(_Interrupted):
+        _run_two_domain()
+    assert calls["n"] == 1
+
+    rows, builds = _stored(store_path)
+    assert rows.empty and builds.empty
+
+    monkeypatch.setattr(cli, "write_topk_block", real_write)
+    _run_two_domain()
+    rows, builds = _stored(store_path)
+    assert len(rows) == len(reference_rows)
+    pd.testing.assert_frame_equal(
+        rows.drop(columns=["built_at"]), reference_rows.drop(columns=["built_at"])
+    )
+    assert builds["row_count"].iloc[0] == len(rows)
+
+
+def test_interrupted_forced_rebuild_keeps_the_previous_rows_and_provenance(monkeypatch, tmp_path):
+    store_path = _seed_two_domains(monkeypatch, tmp_path)
+    _run_two_domain()
+    before_rows, before_builds = _stored(store_path)
+
+    _fail_after_first_block(monkeypatch)
+    with pytest.raises(_Interrupted):
+        _run_two_domain(force=True)
+
+    after_rows, after_builds = _stored(store_path)
+    pd.testing.assert_frame_equal(after_rows, before_rows)  # includes built_at, vintage, package_version
+    pd.testing.assert_frame_equal(after_builds, before_builds)
+
+
+def test_interrupted_rebuild_after_a_changed_vintage_keeps_the_old_build(monkeypatch, tmp_path):
+    store_path = _seed_two_domains(monkeypatch, tmp_path)
+    _run_two_domain()
+    before_rows, before_builds = _stored(store_path)
+
+    save_raw("QCL", _multi_domain_raw("QCL", ["5510", "5312", "5320", "5419"], 1), source="api")
+    _fail_after_first_block(monkeypatch)
+    with pytest.raises(_Interrupted):
+        _run_two_domain()
+
+    after_rows, after_builds = _stored(store_path)
+    pd.testing.assert_frame_equal(after_rows, before_rows)
+    pd.testing.assert_frame_equal(after_builds, before_builds)
+
+
+def test_changed_vintage_replaces_the_build_and_updates_the_record(monkeypatch, tmp_path):
+    store_path = _seed_two_domains(monkeypatch, tmp_path)
+    _run_two_domain()
+    _, first = _stored(store_path)
+
+    save_raw("QCL", _multi_domain_raw("QCL", ["5510", "5312", "5320", "5419"], 1), source="api")
+    _run_two_domain()
+    rows, second = _stored(store_path)
+
+    assert len(second) == 1  # replaced, not appended
+    assert second["data_vintage"].iloc[0] != first["data_vintage"].iloc[0]
+    assert set(rows["data_vintage"]) == {second["data_vintage"].iloc[0]}
+    assert second["row_count"].iloc[0] == len(rows)
+
+
+def test_a_second_config_is_untouched_by_a_forced_rebuild_or_a_failed_one(monkeypatch, tmp_path):
+    store_path = _seed_two_domains(monkeypatch, tmp_path)
+    _run_two_domain()
+    _run_two_domain(transform="levels")
+    all_rows, all_builds = _stored(store_path)
+    assert len(all_builds) == 2
+    # The forced rebuilds below target the default (logdiff) config; "other" is the levels one.
+    transforms = all_rows.groupby("config_hash")["transform"].first()
+    first_hash = transforms[transforms == "logdiff"].index[0]
+    other_hash = transforms[transforms == "levels"].index[0]
+    other_before, other_build_before = _stored(store_path, other_hash)
+    first_before, _ = _stored(store_path, first_hash)
+
+    # A failed forced rebuild of one config leaves both configs as they were.
+    real_write = cli.write_topk_block
+    _fail_after_first_block(monkeypatch)
+    with pytest.raises(_Interrupted):
+        _run_two_domain(force=True)
+    rows_after_failure, builds_after_failure = _stored(store_path)
+    pd.testing.assert_frame_equal(rows_after_failure, all_rows)
+    pd.testing.assert_frame_equal(builds_after_failure, all_builds)
+
+    # A successful forced rebuild replaces only its own config.
+    monkeypatch.setattr(cli, "write_topk_block", real_write)
+    _run_two_domain(force=True)
+    other_after, other_build_after = _stored(store_path, other_hash)
+    pd.testing.assert_frame_equal(other_after, other_before)
+    pd.testing.assert_frame_equal(other_build_after, other_build_before)
+    first_after, _ = _stored(store_path, first_hash)
+    assert len(first_after) == len(first_before)
+    assert set(first_after["built_at"]) != set(first_before["built_at"])
+
+
+def test_empty_build_is_recorded_complete_and_skipped_on_an_unchanged_retry(monkeypatch, tmp_path):
+    """A successful build that yields zero rows used to look absent and was
+    recomputed every time. Its completion record makes it a finished build."""
+    store_path = _seed(monkeypatch, tmp_path)
+    # _sample_raw's two variables are an identity pair, which mechanical="exclude"
+    # drops, so this build legitimately stores nothing.
+    _run_correlate(mechanical="exclude")
+    rows, builds = _stored(store_path)
+    assert rows.empty
+    assert builds["row_count"].tolist() == [0]
+    built_at = builds["built_at"].iloc[0]
+
+    _run_correlate(mechanical="exclude")
+    _, builds_again = _stored(store_path)
+    assert builds_again["built_at"].tolist() == [built_at]  # skipped, not rebuilt
+
+    # ...and it is still rebuilt when the cache moves on.
+    save_raw("QCL", _sample_raw(), source="api")
+    _run_correlate(mechanical="exclude")
+    _, builds_refreshed = _stored(store_path)
+    assert builds_refreshed["built_at"].iloc[0] != built_at
+    assert len(builds_refreshed) == 1
+
+
+def test_store_is_closed_after_a_skip_a_success_and_a_failure(monkeypatch, tmp_path):
+    import duckdb
+
+    store_path = _seed_two_domains(monkeypatch, tmp_path)
+    opened = []
+    real_open = cli.open_store
+
+    def tracking_open(*args, **kwargs):
+        conn = real_open(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(cli, "open_store", tracking_open)
+
+    def assert_closed():
+        assert opened, "correlate should have opened the store"
+        with pytest.raises(duckdb.ConnectionException):
+            opened[-1].execute("SELECT 1")
+
+    _run_two_domain()
+    assert_closed()
+    _run_two_domain()  # skip
+    assert_closed()
+    _fail_after_first_block(monkeypatch)
+    with pytest.raises(_Interrupted):
+        _run_two_domain(force=True)
+    assert_closed()
+    assert store_path.exists()
+
+
+def test_legacy_build_without_completion_record_is_used_and_force_repairs_it(monkeypatch, tmp_path):
+    store_path = _seed_two_domains(monkeypatch, tmp_path)
+    _run_two_domain()
+    full_rows, builds = _stored(store_path)
+    config_hash = builds["config_hash"].iloc[0]
+
+    # Make it look like a store from before completion records, with a partial
+    # build: some rows survive, no record exists.
+    conn = correlation_store_module.open_store(store_path)
+    conn.execute("DELETE FROM correlation_builds")
+    conn.execute(
+        "DELETE FROM correlations WHERE rowid IN (SELECT rowid FROM correlations ORDER BY var_a, var_b LIMIT 5)"
+    )
+    conn.close()
+    partial_rows, no_builds = _stored(store_path)
+    assert no_builds.empty and 0 < len(partial_rows) < len(full_rows)
+
+    _run_two_domain()  # readable and used as-is: nothing changes without --force
+    unchanged_rows, still_no_builds = _stored(store_path)
+    pd.testing.assert_frame_equal(unchanged_rows, partial_rows)
+    assert still_no_builds.empty
+
+    _run_two_domain(force=True)
+    repaired_rows, repaired_builds = _stored(store_path)
+    assert len(repaired_rows) == len(full_rows)
+    assert repaired_builds["config_hash"].tolist() == [config_hash]
+    assert repaired_builds["row_count"].iloc[0] == len(full_rows)

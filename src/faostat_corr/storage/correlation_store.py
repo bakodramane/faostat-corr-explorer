@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
@@ -13,6 +15,12 @@ from faostat_corr.transform.wide import VariableId
 
 CORR_STORE_PATH = DATA_DIR / "correlations.duckdb"
 TABLE_NAME = "correlations"
+# One row per configuration whose build ran to completion: written in the same
+# transaction as the correlation rows it describes, so a configuration is
+# "built" exactly when this table says so - never because some of its rows
+# happen to be present, and never absent because a legitimate build yielded no
+# rows. See atomic_build.
+BUILDS_TABLE = "correlation_builds"
 
 # "abs_r" ranks by |r| so strong negative correlates surface alongside
 # strong positive ones; both the leaderboard and correlates-of-one queries
@@ -113,6 +121,20 @@ def open_store(path: Path = CORR_STORE_PATH) -> duckdb.DuckDBPyConnection:
     # tracking" are different states, same reasoning as year_from/year_to/
     # area_scope above, so never backfilled with a guess.
     conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS flag_filter VARCHAR")
+    # Completion records (v0.9.0). A store written before this table existed
+    # simply gains it empty: its rows stay readable, but their completeness
+    # was never recorded and can't be established retrospectively - see
+    # config_status and the "legacy" state below.
+    conn.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {BUILDS_TABLE} (
+            config_hash VARCHAR,
+            data_vintage VARCHAR,
+            built_at VARCHAR,
+            row_count BIGINT
+        )
+        """
+    )
     return conn
 
 
@@ -171,28 +193,106 @@ def compute_config_hash(
     return hashlib.sha256(encoded).hexdigest()[:16]
 
 
-def has_config(conn: duckdb.DuckDBPyConnection, config_hash: str) -> bool:
-    row = conn.execute(
+# config_status values.
+STATUS_COMPLETE = "complete"
+STATUS_LEGACY = "legacy"
+STATUS_ABSENT = "absent"
+
+
+def config_status(conn: duckdb.DuckDBPyConnection, config_hash: str) -> str:
+    """Whether a configuration has been built, and whether that is known.
+
+    "complete": a completion record exists, written in the same transaction
+    as the rows it counts (so the build ran to the end, even if it yielded no
+    rows). "legacy": rows exist but no completion record does - a build from
+    before completion records, which may or may not have been interrupted;
+    that can't be established after the fact, so it is readable and treated as
+    built (what every earlier version did) but `correlate --force` is the
+    way to make it provably complete. "absent": neither."""
+    has_record = conn.execute(
+        f"SELECT EXISTS(SELECT 1 FROM {BUILDS_TABLE} WHERE config_hash = ?)", [config_hash]
+    ).fetchone()[0]
+    if has_record:
+        return STATUS_COMPLETE
+    has_rows = conn.execute(
         f"SELECT EXISTS(SELECT 1 FROM {TABLE_NAME} WHERE config_hash = ?)", [config_hash]
-    ).fetchone()
-    return bool(row[0])
+    ).fetchone()[0]
+    return STATUS_LEGACY if has_rows else STATUS_ABSENT
+
+
+def has_config(conn: duckdb.DuckDBPyConnection, config_hash: str) -> bool:
+    """True for a completed build (including a legitimately empty one) and for
+    a legacy build whose rows predate completion records - see config_status."""
+    return config_status(conn, config_hash) != STATUS_ABSENT
 
 
 def clear_config(conn: duckdb.DuckDBPyConnection, config_hash: str) -> None:
-    """Delete a config's previously stored rows, ahead of a forced recompute."""
+    """Delete a config's stored rows and completion record. Inside an
+    atomic_build this is part of the transaction and is undone on failure;
+    called on its own it takes effect at once."""
     conn.execute(f"DELETE FROM {TABLE_NAME} WHERE config_hash = ?", [config_hash])
+    conn.execute(f"DELETE FROM {BUILDS_TABLE} WHERE config_hash = ?", [config_hash])
 
 
 def get_config_data_vintage(conn: duckdb.DuckDBPyConnection, config_hash: str) -> str | None:
     """The data_vintage recorded for a config_hash already in the store, or
     None if the config isn't present, or predates data_vintage tracking
-    (v0.1.x). cli.correlate compares this against the current cache manifest
-    before trusting has_config, so a store isn't silently served stale after
-    a `refresh` (review item C)."""
+    (v0.1.x). Read from the completion record when there is one (the only
+    place an empty build keeps it), else from the config's rows.
+    cli.correlate compares this against the current cache manifest before
+    trusting has_config, so a store isn't silently served stale after a
+    `refresh` (review item C)."""
+    row = conn.execute(
+        f"SELECT data_vintage FROM {BUILDS_TABLE} WHERE config_hash = ? LIMIT 1", [config_hash]
+    ).fetchone()
+    if row:
+        return row[0]
     row = conn.execute(
         f"SELECT data_vintage FROM {TABLE_NAME} WHERE config_hash = ? LIMIT 1", [config_hash]
     ).fetchone()
     return row[0] if row else None
+
+
+@dataclass
+class BuildSession:
+    """Handed to the body of an atomic_build: the caller adds each written
+    block's row count so the completion record carries the total."""
+
+    row_count: int = 0
+
+
+@contextmanager
+def atomic_build(
+    conn: duckdb.DuckDBPyConnection,
+    config_hash: str,
+    *,
+    data_vintage: str | None,
+    built_at: str | None,
+) -> Iterator[BuildSession]:
+    """Replace a configuration's stored build in one DuckDB transaction.
+
+    On entry the transaction begins and the config's existing rows and
+    completion record are deleted; the body streams its blocks through
+    write_topk_block as before; on normal exit the completion record (config
+    hash, data vintage, build time, total row count) is inserted and the
+    transaction commits. Any exception - including KeyboardInterrupt -
+    rolls back the deletion, every insert and the record together, so a
+    failed forced rebuild leaves the previous build exactly as it was and a
+    failed first build leaves nothing, and is retried from scratch rather
+    than mistaken for a finished one."""
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        clear_config(conn, config_hash)
+        session = BuildSession()
+        yield session
+        conn.execute(
+            f"INSERT INTO {BUILDS_TABLE} VALUES (?, ?, ?, ?)",
+            [config_hash, data_vintage, built_at, session.row_count],
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
 
 
 def write_topk_block(
@@ -213,7 +313,7 @@ def write_topk_block(
     built_at: str | None = None,
     mechanical: str | None = None,
     flag_filter: str | None = None,
-) -> None:
+) -> int:
     """Write one block's top-K rows (as yielded by
     engine.topk.build_topk_blocks: var_a, var_b, r, n, relationship keyed by
     variable_id tuple) to the store, tagged with this build's
@@ -237,9 +337,13 @@ def write_topk_block(
     for every row, the same value build_topk_blocks itself defaults to when
     given no relationship_lookup - a caller that never classifies anything
     and a caller that classifies and finds nothing related read identically
-    from the store afterwards."""
+    from the store afterwards.
+
+    Returns the number of rows written. It does not commit on its own account:
+    inside an atomic_build the rows only become visible with the build's
+    completion record."""
     if block.empty:
-        return
+        return 0
     relationship = block["relationship"] if "relationship" in block.columns else "none"
     area_scope = ",".join(sorted(area_codes)) if area_codes else None
     # `to_write` is read by name below via DuckDB's local-variable replacement
@@ -278,6 +382,7 @@ def write_topk_block(
         "year_from, year_to, area_scope, flag_filter "
         "FROM to_write"
     )
+    return len(block)
 
 
 def list_configs(conn: duckdb.DuckDBPyConnection) -> pd.DataFrame:

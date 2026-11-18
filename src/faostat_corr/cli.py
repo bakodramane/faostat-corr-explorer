@@ -34,11 +34,13 @@ from faostat_corr.storage.cache import (
 )
 from faostat_corr.storage.correlation_store import (
     CORR_STORE_PATH,
-    clear_config,
+    STATUS_ABSENT,
+    STATUS_LEGACY,
+    atomic_build,
     compute_config_hash,
+    config_status,
     export_store_to_parquet,
     get_config_data_vintage,
-    has_config,
     open_store,
     write_topk_block,
 )
@@ -227,12 +229,75 @@ def correlate(
     )
     data_vintage = _data_vintage(domains)
     conn = open_store()
-    if has_config(conn, config_hash) and not force:
+    try:
+        _correlate_into(
+            conn,
+            config_hash=config_hash,
+            data_vintage=data_vintage,
+            domains=domains,
+            transform=transform,
+            method=method,
+            min_overlap=min_overlap,
+            min_variable_coverage=min_variable_coverage,
+            exclude_aggregates=exclude_aggregates,
+            top_k=top_k,
+            block_size=block_size,
+            force=force,
+            winsorize=winsorize,
+            mechanical=mechanical,
+            year_from=year_from,
+            year_to=year_to,
+            area_codes=area_codes,
+            flag_filter=flag_filter,
+            threads=threads,
+        )
+    finally:
+        # Closed on a skip, a success and a failure alike: a build that
+        # raised must not keep the store's file lock for the life of the
+        # process (the dashboard, or a retry in the same one, needs it).
+        conn.close()
+
+
+def _correlate_into(
+    conn,
+    *,
+    config_hash: str,
+    data_vintage: str,
+    domains: list[str],
+    transform: str,
+    method: str,
+    min_overlap: int,
+    min_variable_coverage: float,
+    exclude_aggregates: bool,
+    top_k: int,
+    block_size: int,
+    force: bool,
+    winsorize: float,
+    mechanical: str,
+    year_from: int | None,
+    year_to: int | None,
+    area_codes: list[str] | None,
+    flag_filter: str,
+    threads: int | None,
+) -> None:
+    status = config_status(conn, config_hash)
+    if status != STATUS_ABSENT and not force:
         stored_vintage = get_config_data_vintage(conn, config_hash)
+        if status == STATUS_LEGACY and (stored_vintage is None or stored_vintage == data_vintage):
+            logger.warning(
+                "Configuration %s has rows in the store but no completion record: it was "
+                "built before builds were recorded as complete, so whether an interrupted "
+                "run left it partial can't be established. Using it as-is (domains=%s, "
+                "transform=%s, method=%s, min_overlap=%d). Pass --force to rebuild it and "
+                "record it as complete.",
+                config_hash,
+                domains,
+                transform,
+                method,
+                min_overlap,
+            )
+            return
         if stored_vintage is None:
-            # Predates data_vintage tracking (pre-v0.2.0): staleness can't be
-            # checked, so this keeps the old behaviour - skip, as a v0.1.x
-            # build always did - rather than force an unrequested rebuild.
             logger.info(
                 "Configuration %s already built (domains=%s, transform=%s, method=%s, "
                 "min_overlap=%d); data vintage predates tracking, so staleness can't "
@@ -269,10 +334,9 @@ def correlate(
             stored_vintage,
             data_vintage,
         )
-        clear_config(conn, config_hash)
-    elif force:
-        clear_config(conn, config_hash)
 
+    # Nothing is deleted yet: the previous build (if any) is replaced inside
+    # the transaction below, only once the new one has been computed.
     logger.info("Loading cached raw data for domains (one at a time): %s", domains)
     scope = build_scope(
         domains,
@@ -321,39 +385,38 @@ def correlate(
         winsorize,
         mechanical,
     )
-    rows_written = 0
-    for block in build_topk_blocks(
-        standardized,
-        variables,
-        top_k=top_k,
-        block_size=block_size,
-        min_overlap=min_overlap,
-        mechanical=mechanical,
-        relationship_lookup=relationship_lookup,
-    ):
-        write_topk_block(
-            conn,
-            block,
-            method=method,
-            transform=transform,
-            config_hash=config_hash,
-            exclude_aggregates=exclude_aggregates,
-            min_variable_coverage=min_variable_coverage,
-            winsorize=winsorize,
-            data_vintage=data_vintage,
-            package_version=package_version,
-            built_at=built_at,
+    with atomic_build(conn, config_hash, data_vintage=data_vintage, built_at=built_at) as build:
+        for block in build_topk_blocks(
+            standardized,
+            variables,
+            top_k=top_k,
+            block_size=block_size,
+            min_overlap=min_overlap,
             mechanical=mechanical,
-            year_from=year_from,
-            year_to=year_to,
-            area_codes=area_codes,
-            flag_filter=flag_filter,
-        )
-        rows_written += len(block)
+            relationship_lookup=relationship_lookup,
+        ):
+            build.row_count += write_topk_block(
+                conn,
+                block,
+                method=method,
+                transform=transform,
+                config_hash=config_hash,
+                exclude_aggregates=exclude_aggregates,
+                min_variable_coverage=min_variable_coverage,
+                winsorize=winsorize,
+                data_vintage=data_vintage,
+                package_version=package_version,
+                built_at=built_at,
+                mechanical=mechanical,
+                year_from=year_from,
+                year_to=year_to,
+                area_codes=area_codes,
+                flag_filter=flag_filter,
+            )
 
     logger.info(
         "Wrote %d correlation rows to %s (config_hash=%s)",
-        rows_written,
+        build.row_count,
         CORR_STORE_PATH,
         config_hash,
     )

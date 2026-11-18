@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import duckdb
 import pandas as pd
+import pytest
 
 from faostat_corr.storage.correlation_store import (
+    atomic_build,
     clear_config,
     compute_config_hash,
+    config_status,
     correlates_of,
     export_store_to_parquet,
+    get_config_data_vintage,
     has_config,
     leaderboard,
     list_configs,
@@ -518,3 +522,122 @@ def test_export_store_to_parquet_creates_missing_parent_directories(tmp_path):
     export_store_to_parquet(conn, out_path)
 
     assert out_path.exists()
+
+
+def _write(conn, config_hash, **kwargs):
+    return write_topk_block(
+        conn,
+        _sample_block(),
+        method="pearson",
+        transform="growth",
+        config_hash=config_hash,
+        exclude_aggregates=False,
+        min_variable_coverage=0.0,
+        **kwargs,
+    )
+
+
+def test_atomic_build_commits_rows_and_one_completion_record_together(tmp_path):
+    path = tmp_path / "corr.duckdb"
+    conn = open_store(path)
+    with atomic_build(conn, "h1", data_vintage="v1", built_at="t1") as build:
+        build.row_count += _write(conn, "h1", data_vintage="v1", built_at="t1")
+        build.row_count += _write(conn, "h1", data_vintage="v1", built_at="t1")
+    conn.close()
+
+    conn = open_store(path)
+    assert config_status(conn, "h1") == "complete"
+    record = conn.execute("SELECT config_hash, data_vintage, built_at, row_count FROM correlation_builds").fetchall()
+    assert record == [("h1", "v1", "t1", 6)]
+    assert conn.execute("SELECT COUNT(*) FROM correlations").fetchone()[0] == 6
+    assert get_config_data_vintage(conn, "h1") == "v1"
+
+
+def test_atomic_build_failure_rolls_back_deletion_inserts_and_record(tmp_path):
+    path = tmp_path / "corr.duckdb"
+    conn = open_store(path)
+    with atomic_build(conn, "h1", data_vintage="old", built_at="t0") as build:
+        build.row_count += _write(conn, "h1", data_vintage="old", built_at="t0")
+    with atomic_build(conn, "h2", data_vintage="other", built_at="t0") as build:
+        build.row_count += _write(conn, "h2", data_vintage="other", built_at="t0")
+    before = (
+        conn.execute("SELECT * FROM correlations ORDER BY config_hash, var_a, var_b").fetchdf(),
+        conn.execute("SELECT * FROM correlation_builds ORDER BY config_hash").fetchdf(),
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        with atomic_build(conn, "h1", data_vintage="new", built_at="t1") as build:
+            build.row_count += _write(conn, "h1", data_vintage="new", built_at="t1")
+            assert conn.execute("SELECT COUNT(*) FROM correlations WHERE config_hash = 'h1'").fetchone()[0] == 3
+            raise KeyboardInterrupt
+
+    after = (
+        conn.execute("SELECT * FROM correlations ORDER BY config_hash, var_a, var_b").fetchdf(),
+        conn.execute("SELECT * FROM correlation_builds ORDER BY config_hash").fetchdf(),
+    )
+    pd.testing.assert_frame_equal(after[0], before[0])
+    pd.testing.assert_frame_equal(after[1], before[1])
+    # the connection is usable again, not stuck inside an aborted transaction
+    _write(conn, "h3")
+
+
+def test_empty_atomic_build_is_complete_with_zero_rows(tmp_path):
+    conn = open_store(tmp_path / "corr.duckdb")
+    assert config_status(conn, "empty") == "absent"
+    assert not has_config(conn, "empty")
+    with atomic_build(conn, "empty", data_vintage="v", built_at="t"):
+        pass
+    assert config_status(conn, "empty") == "complete"
+    assert has_config(conn, "empty")
+    assert get_config_data_vintage(conn, "empty") == "v"
+    assert conn.execute("SELECT row_count FROM correlation_builds").fetchone()[0] == 0
+
+
+def test_clear_config_removes_rows_and_record_for_that_config_only(tmp_path):
+    conn = open_store(tmp_path / "corr.duckdb")
+    for config in ("a", "b"):
+        with atomic_build(conn, config, data_vintage="v", built_at="t") as build:
+            build.row_count += _write(conn, config)
+    clear_config(conn, "a")
+    assert config_status(conn, "a") == "absent"
+    assert config_status(conn, "b") == "complete"
+    assert conn.execute("SELECT COUNT(*) FROM correlations").fetchone()[0] == 3
+
+
+def test_legacy_store_without_completion_table_is_readable_and_reported_legacy(tmp_path):
+    """A store from before completion records gains an empty table on open;
+    its configs are readable and reported "legacy" - rows present, completeness
+    unknowable - until a forced rebuild writes the record."""
+    path = tmp_path / "legacy.duckdb"
+    legacy = duckdb.connect(str(path))
+    legacy.execute(
+        """
+        CREATE TABLE correlations (
+            var_a VARCHAR, var_b VARCHAR, r DOUBLE, n BIGINT, method VARCHAR,
+            transform VARCHAR, domain_a VARCHAR, domain_b VARCHAR, config_hash VARCHAR,
+            exclude_aggregates BOOLEAN, min_variable_coverage DOUBLE, winsorize DOUBLE,
+            relationship VARCHAR, data_vintage VARCHAR, package_version VARCHAR,
+            built_at VARCHAR, mechanical VARCHAR, year_from BIGINT, year_to BIGINT,
+            area_scope VARCHAR, flag_filter VARCHAR
+        )
+        """
+    )
+    legacy.execute(
+        "INSERT INTO correlations VALUES ('5510:15', '5510:56', 0.5, 100, 'pearson', 'growth', "
+        "'QCL', 'QCL', 'oldhash', false, 0.0, 0.0, 'none', 'oldvintage', '0.8.0', 'then', "
+        "'exclude', NULL, NULL, NULL, 'all')"
+    )
+    legacy.close()
+
+    conn = open_store(path)
+    assert conn.execute("SELECT COUNT(*) FROM correlation_builds").fetchone()[0] == 0
+    assert config_status(conn, "oldhash") == "legacy"
+    assert has_config(conn, "oldhash")
+    assert get_config_data_vintage(conn, "oldhash") == "oldvintage"
+    assert len(leaderboard(conn, config_hash="oldhash")) == 1
+    assert list(list_configs(conn)["config_hash"]) == ["oldhash"]
+
+    with atomic_build(conn, "oldhash", data_vintage="newvintage", built_at="now") as build:
+        build.row_count += _write(conn, "oldhash", data_vintage="newvintage")
+    assert config_status(conn, "oldhash") == "complete"
+    assert conn.execute("SELECT COUNT(*) FROM correlations WHERE config_hash = 'oldhash'").fetchone()[0] == 3
