@@ -3,6 +3,10 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+# Candidate columns are counted in batches (engine.correlate.DEFAULT_BATCH_BYTES),
+# so the presence masks never cover the whole matrix.
+from faostat_corr.engine.correlate import DEFAULT_BATCH_BYTES, column_batches
+
 DEFAULT_RECENT_YEARS = 5
 
 
@@ -11,6 +15,7 @@ def gap_coverage(
     target_index: int,
     observation_keys: list[tuple[str, int]],
     recent_years: int = DEFAULT_RECENT_YEARS,
+    batch_bytes: int = DEFAULT_BATCH_BYTES,
 ) -> pd.DataFrame:
     """For every column (candidate) in `raw_matrix`, how much of the
     target's own missing-data gap it could plausibly fill (review item B1):
@@ -83,9 +88,18 @@ def gap_coverage(
     recent_missing_eligible = target_missing_eligible & (years >= recent_cutoff)
     recent_missing_n = int(recent_missing_eligible.sum())
 
-    presence = ~np.isnan(raw_matrix)
-    gap_fill_n = (target_missing_eligible[:, None] & presence).sum(axis=0)
-    recent_gap_fill_n = (recent_missing_eligible[:, None] & presence).sum(axis=0)
+    # Only the rows where the target is missing (inside the eligible grid)
+    # matter, so presence is read from just those rows, a batch of columns at a
+    # time: no full-width mask is built. `recent_in_gap` marks which of those
+    # rows fall in the recent window.
+    gap_rows = np.flatnonzero(target_missing_eligible)
+    recent_in_gap = recent_missing_eligible[gap_rows]
+    gap_fill_n = np.empty(n_vars, dtype=np.int64)
+    recent_gap_fill_n = np.empty(n_vars, dtype=np.int64)
+    for start, stop in column_batches(raw_matrix.shape[0], n_vars, batch_bytes):
+        presence = ~np.isnan(raw_matrix[gap_rows, start:stop])
+        gap_fill_n[start:stop] = np.count_nonzero(presence, axis=0)
+        recent_gap_fill_n[start:stop] = np.count_nonzero(presence[recent_in_gap], axis=0)
 
     with np.errstate(invalid="ignore", divide="ignore"):
         gap_fill_share = (
