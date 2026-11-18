@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -153,6 +155,79 @@ def is_domain_stale(domain_code: str, max_age_hours: float) -> bool:
         return True
     pulled_at = datetime.fromisoformat(entry["pulled_at"])
     return datetime.now(timezone.utc) - pulled_at > timedelta(hours=max_age_hours)
+
+
+def _file_stamp(path: Path) -> tuple[int, int] | None:
+    """(mtime_ns, size) of a file, or None if it doesn't exist."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+# (data_dir, *per-domain (domain, pulled_at, rows, source, raw_stamp,
+# registry_stamp)). Strings, ints and None only, so it is hashable and usable
+# as a Streamlit cache key.
+Revision = tuple
+
+
+@dataclass(frozen=True, eq=False)
+class CacheSnapshot:
+    """The cache manifest as read at one moment - once per dashboard rerun.
+
+    Everything on a page that describes the cache (the freshness caption, an
+    export's data vintage) and everything that decides whether a cached
+    matrix is still current (`revision`) reads from this one object, so the
+    provenance shown is the provenance the result was keyed on, and a domain
+    refreshed mid-rerun can't make the two disagree.
+
+    `data_dir` is part of every revision, so pointing the dashboard at another
+    data directory can't be served from a matrix built from the first."""
+
+    data_dir: str
+    manifest: dict = field(default_factory=dict)
+
+    def entry(self, domain_code: str) -> dict | None:
+        return self.manifest.get(domain_code)
+
+    def pulled_at(self, domain_code: str) -> str | None:
+        return (self.entry(domain_code) or {}).get("pulled_at")
+
+    def revision(self, domain_codes: Iterable[str], *, exclude_aggregates: bool = False) -> Revision:
+        """A compact, hashable fingerprint of the raw data behind `domain_codes`.
+
+        Per domain it holds the manifest's pulled_at/rows/source - which
+        `save_raw` rewrites on every save, so any change made through the normal
+        cache writer changes it - plus two file stamps for the cases the
+        manifest can't cover: the raw parquet's (mtime, size) when the manifest
+        has no entry (a cache that predates the manifest, whose entry would
+        otherwise be a constant None that never invalidates), and, only when
+        aggregates are excluded, the area registry's, since a changed registry
+        changes which rows survive aggregate filtering. Domains outside the
+        selection are not part of it, so refreshing one leaves the others'
+        cached matrices in use."""
+        parts = []
+        for domain_code in sorted(set(domain_codes)):
+            entry = self.entry(domain_code)
+            raw_stamp = _file_stamp(raw_path(domain_code)) if entry is None else None
+            registry_stamp = _file_stamp(area_registry_path(domain_code)) if exclude_aggregates else None
+            parts.append(
+                (
+                    domain_code,
+                    (entry or {}).get("pulled_at"),
+                    (entry or {}).get("rows"),
+                    (entry or {}).get("source"),
+                    raw_stamp,
+                    registry_stamp,
+                )
+            )
+        return (str(self.data_dir), *parts)
+
+
+def read_cache_snapshot() -> CacheSnapshot:
+    """Read the manifest once and return it with the configured data dir."""
+    return CacheSnapshot(data_dir=str(DATA_DIR), manifest=read_manifest())
 
 
 def _update_manifest(domain_code: str, *, source: str, rows: int) -> None:

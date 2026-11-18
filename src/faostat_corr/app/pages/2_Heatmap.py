@@ -24,9 +24,9 @@ from faostat_corr.domains import domain_help, domain_label
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, masked_pearson
 from faostat_corr.storage.cache import (
     DEFAULT_DOMAIN,
-    domain_manifest_entry,
     list_cached_domains,
     load_raw_multi,
+    read_cache_snapshot,
 )
 from faostat_corr.storage.registry import build_variable_registry
 from faostat_corr.transform.filters import (
@@ -56,9 +56,18 @@ st.caption(
 )
 
 
-@st.cache_data(show_spinner="Loading the variable registry...")
+# Both caches below are keyed on `revision`, a fingerprint of the selected
+# domain's raw data from this rerun's one cache snapshot (see
+# storage.cache.CacheSnapshot), so a domain re-saved through the cache writer
+# is reloaded rather than served from an entry built from the old data. The
+# matrix cache is bounded so superseded revisions are evicted.
+MAX_CACHED_MATRICES = 3
+
+
+@st.cache_data(show_spinner="Loading the variable registry...", max_entries=4)
 def _registry(
     domain_code: str,
+    revision: tuple,
     year_from: int | None = None,
     year_to: int | None = None,
     area_codes: tuple[str, ...] | None = None,
@@ -74,9 +83,12 @@ def _registry(
     return build_variable_registry(raw)
 
 
-@st.cache_data(show_spinner="Loading, filtering, and transforming the domain's series...")
+@st.cache_data(
+    show_spinner="Loading, filtering, and transforming the domain's series...", max_entries=MAX_CACHED_MATRICES
+)
 def _standardized_matrix(
     domain_code: str,
+    revision: tuple,
     exclude_aggregates: bool,
     min_variable_coverage: float,
     transform: str,
@@ -107,6 +119,7 @@ def _standardized_matrix(
     return standardize_columns(transformed, variables)
 
 
+snapshot = read_cache_snapshot()  # the only manifest read this rerun
 domains = list_cached_domains()
 if not domains:
     st.info(
@@ -210,7 +223,7 @@ flag_filter = st.sidebar.selectbox(
     "'official_only' keeps only official (or unflagged pre-flag-era) cells.",
 )
 
-registry = _registry(domain, year_from, year_to, area_codes, flag_filter)
+registry = _registry(domain, snapshot.revision([domain]), year_from, year_to, area_codes, flag_filter)
 if registry.empty:
     st.error(f"No cached raw data for domain {domain!r} under the active scope.")
     st.stop()
@@ -239,6 +252,7 @@ max_variables = st.number_input(
 try:
     standardized, variables = _standardized_matrix(
         domain,
+        snapshot.revision([domain], exclude_aggregates=exclude_aggregates),
         exclude_aggregates,
         min_variable_coverage,
         transform,
@@ -357,9 +371,7 @@ config = {
     "min_overlap": int(min_overlap),
     "element filter": element_choice,
     "max_variables (heatmap cap)": int(max_variables),
-    "data_vintage (cache pulled_at)": (domain_manifest_entry(domain) or {}).get(
-        "pulled_at", "unknown"
-    ),
+    "data_vintage (cache pulled_at)": snapshot.pulled_at(domain) or "unknown",
 }
 column_notes = {
     "r": "Pearson or Spearman coefficient (method) under the active transform.",

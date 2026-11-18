@@ -46,8 +46,8 @@ from faostat_corr.engine.residuals import compute_residuals
 from faostat_corr.engine.threads import limit_blas_threads
 from faostat_corr.storage.cache import (
     DEFAULT_DOMAIN,
-    domain_manifest_entry,
     list_cached_domains,
+    read_cache_snapshot,
 )
 from faostat_corr.transform.filters import (
     DEFAULT_MIN_VARIABLE_COVERAGE,
@@ -80,6 +80,19 @@ st.caption(
 )
 
 
+# Every cache below is keyed on `revision` - a fingerprint of the selected
+# domains' raw data taken from one cache snapshot per rerun
+# (storage.cache.CacheSnapshot) - as well as on the widget values. Without it a
+# cache written through `save_raw` after a first render kept serving the
+# old matrix (and an export stamped with the new vintage). The revision
+# changes whenever a selected domain's cache is rewritten, and not when a
+# domain outside the selection is. Large matrices are bounded (max_entries),
+# so the entry for a superseded revision is evicted as new ones arrive rather
+# than held for the life of the server.
+MAX_CACHED_SCOPES = 2
+MAX_CACHED_MATRICES = 4
+MAX_CACHED_REGISTRIES = 4
+
 # st.cache_resource (review item B2), not st.cache_data: a multi-domain
 # matrix can reach hundreds of megabytes, and cache_resource returns the
 # same object to every caller rather than cache_data's default deep copy on
@@ -87,9 +100,10 @@ st.caption(
 # registry and its official-flag matrix, so the selected domains are read
 # from disk once per scope rather than once per use, and one
 # domain at a time (transform.scope.build_scope).
-@st.cache_resource(show_spinner="Loading the selected domains...")
+@st.cache_resource(show_spinner="Loading the selected domains...", max_entries=MAX_CACHED_SCOPES)
 def _scope(
     domains: list[str],
+    revision: tuple,
     exclude_aggregates: bool,
     min_variable_coverage: float,
     year_from: int | None = None,
@@ -110,9 +124,10 @@ def _scope(
     )
 
 
-@st.cache_data(show_spinner="Loading the variable registry...")
+@st.cache_data(show_spinner="Loading the variable registry...", max_entries=MAX_CACHED_REGISTRIES)
 def _registry(
     domains: list[str],
+    revision: tuple,
     exclude_aggregates: bool,
     min_variable_coverage: float,
     year_from: int | None = None,
@@ -121,16 +136,19 @@ def _registry(
     flag_filter: str = DEFAULT_FLAG_FILTER,
 ) -> pd.DataFrame:
     return _scope(
-        domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes, flag_filter
+        domains, revision, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes, flag_filter
     ).registry
 
 
 # Cached separately from _scope so that switching the target variable
 # doesn't re-run transform -> winsorize -> standardise on every rerun, and
 # switching the transform doesn't reload the data.
-@st.cache_resource(show_spinner="Transforming and standardising the selected domains...")
+@st.cache_resource(
+    show_spinner="Transforming and standardising the selected domains...", max_entries=MAX_CACHED_MATRICES
+)
 def _standardized_matrix(
     domains: list[str],
+    revision: tuple,
     exclude_aggregates: bool,
     min_variable_coverage: float,
     transform: str,
@@ -144,7 +162,7 @@ def _standardized_matrix(
     """The same pipeline as app.rebuild.rebuild_standardized_matrix, from
     the cached _scope rather than a fresh load."""
     wide = _scope(
-        domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes, flag_filter
+        domains, revision, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes, flag_filter
     ).wide
     transformed = transform_values(
         wide.values, wide.observation_keys, transform=transform, method=method, winsorize=winsorize
@@ -155,6 +173,7 @@ def _standardized_matrix(
 
 def _raw_matrix(
     domains: list[str],
+    revision: tuple,
     exclude_aggregates: bool,
     min_variable_coverage: float,
     year_from: int | None = None,
@@ -179,11 +198,12 @@ def _raw_matrix(
     same filtered raw data, since it must share the wide matrix's exact
     missingness pattern."""
     scope = _scope(
-        domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes, flag_filter
+        domains, revision, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes, flag_filter
     )
     return scope.wide, scope.official
 
 
+snapshot = read_cache_snapshot()  # the only manifest read this rerun
 cached_domains = list_cached_domains()
 if not cached_domains:
     st.info(
@@ -341,9 +361,12 @@ st.info(
     f"**transform = {transform}**, **method = {method}**{scope_suffix}."
 )
 
+revision = snapshot.revision(domains, exclude_aggregates=exclude_aggregates)
+
 try:
     standardized, standardized_variables, observation_keys = _standardized_matrix(
         domains,
+        revision,
         exclude_aggregates,
         min_variable_coverage,
         transform,
@@ -356,6 +379,7 @@ try:
     )
     registry = _registry(
         domains,
+        revision,
         exclude_aggregates,
         min_variable_coverage,
         year_from,
@@ -380,7 +404,7 @@ st.caption(
 # than assume the dashboard reflects a fresh, API-sourced pull. Shown once
 # per selected domain, since the scope is no longer a single fixed domain.
 for domain in domains:
-    manifest_entry = domain_manifest_entry(domain)
+    manifest_entry = snapshot.entry(domain)
     if manifest_entry is None:
         st.warning(
             f"No manifest entry found for {domain} - freshness unknown "
@@ -488,6 +512,7 @@ if target is not None:
     # guaranteed to match standardized_variables'.
     raw, official = _raw_matrix(
         domains,
+        revision,
         exclude_aggregates,
         min_variable_coverage,
         year_from,
@@ -655,7 +680,7 @@ if target is not None:
         "min_overlap": int(min_overlap),
         "hide_mechanical": hide_mechanical,
         "data_vintage (domain: cache pulled_at)": ", ".join(
-            f"{d}={(domain_manifest_entry(d) or {}).get('pulled_at', 'unknown')}" for d in domains
+            f"{d}={snapshot.pulled_at(d) or 'unknown'}" for d in domains
         ),
     }
     column_notes = {

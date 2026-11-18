@@ -13,17 +13,24 @@ from faostat_corr.app.export import (
     to_csv_bytes,
     to_excel_bytes,
 )
+from faostat_corr.app.metadata import attach_variable_metadata, load_domain_metadata
 from faostat_corr.app.plotting import exact_spearman, recompute_r_n, scatter_dataframe
 from faostat_corr.app.rebuild import rebuild_pair_series
 from faostat_corr.domains import domain_help, domain_label
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP
-from faostat_corr.storage.cache import DEFAULT_DOMAIN, domain_manifest_entry, load_raw_multi
+from faostat_corr.storage.cache import DEFAULT_DOMAIN, load_raw, read_cache_snapshot
 from faostat_corr.storage.correlation_store import leaderboard, list_configs, open_store
-from faostat_corr.storage.registry import build_variable_registry
 from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER
 
 ANY = "(any)"
 R_TOLERANCE = 1e-3
+MAX_CACHED_METADATA = 16
+MAX_CACHED_PAIRS = 16
+# The only manifest read this rerun. Raw-data caches below are keyed on a
+# revision taken from it; the staleness warning compares a stored build's
+# vintage against it. Those are different things: a build's recorded vintage is
+# fixed when it was built, the revision tracks the cache as it is now.
+snapshot = read_cache_snapshot()
 export_package_version = package_version()
 
 st.set_page_config(page_title="Leaderboard - FAOSTAT Correlation Explorer", layout="wide")
@@ -76,64 +83,22 @@ def _query_leaderboard(
     )
 
 
-@st.cache_data(show_spinner="Loading variable labels...")
-def _label_lookup(domain_code: str) -> dict[str, str]:
-    try:
-        raw = load_raw_multi([domain_code])
-    except FileNotFoundError:
-        return {}
-    registry = build_variable_registry(raw)
-    return {
-        f"{element}:{item}": label
-        for element, item, label in zip(
-            registry["element_code"], registry["item_code"], registry["label"]
-        )
-    }
+# One metadata table per domain (labels plus the export's element/item/unit
+# columns), built from a single registry pass and keyed on `revision` - the
+# domain's raw-data fingerprint from this rerun's cache snapshot - so it is
+# rebuilt when the domain's cache is rewritten and reused otherwise. The
+# page reads it once per distinct domain on the board
+# (app.metadata.attach_variable_metadata), not once per row.
+@st.cache_data(show_spinner="Loading variable labels...", max_entries=MAX_CACHED_METADATA)
+def _domain_metadata(domain_code: str, revision: tuple) -> pd.DataFrame:
+    return load_domain_metadata(domain_code, load_raw)
 
 
-@st.cache_data(show_spinner="Loading variable details...")
-def _variable_details_lookup(domain_code: str) -> pd.DataFrame:
-    """element/item codes, labels and unit for every variable in
-    `domain_code`, indexed by the same "{element_code}:{item_code}" string
-    board's var_a/var_b columns use - so an export can attach each side's
-    codes and unit next to its display label (review item B6) without a
-    second full registry build at export time. Returns an empty frame with
-    the same columns if the domain's cache is missing, matching
-    _label_lookup's empty-dict fallback."""
-    columns = ["element_code", "item_code", "element", "item", "unit"]
-    try:
-        raw = load_raw_multi([domain_code])
-    except FileNotFoundError:
-        return pd.DataFrame(columns=columns)
-    registry = build_variable_registry(raw)
-    details = registry[columns].copy()
-    details.index = [
-        f"{element}:{item}"
-        for element, item in zip(registry["element_code"], registry["item_code"])
-    ]
-    return details
-
-
-def _merge_variable_details(
-    board: pd.DataFrame, domain_column: str, var_column: str, suffix: str
-) -> pd.DataFrame:
-    """`board`'s `var_column` values resolved to element/item codes, labels
-    and unit via `_variable_details_lookup`, grouped by `domain_column`
-    since a leaderboard view with no domain filter can span several domains
-    at once - each needing its own registry lookup. Suffixed (`_a`/`_b`) so
-    the two sides of a pair can sit side by side in the export."""
-    parts = [
-        _variable_details_lookup(domain_code).reindex(group[var_column]).set_axis(group.index)
-        for domain_code, group in board.groupby(domain_column)
-    ]
-    combined = pd.concat(parts).reindex(board.index) if parts else pd.DataFrame(index=board.index)
-    return combined.add_suffix(suffix)
-
-
-@st.cache_data(show_spinner="Loading and transforming the selected pair's series...")
+@st.cache_data(show_spinner="Loading and transforming the selected pair's series...", max_entries=MAX_CACHED_PAIRS)
 def _pair_series(
     variable_a: tuple[str, str, str],
     variable_b: tuple[str, str, str],
+    revision: tuple,
     exclude_aggregates: bool,
     transform: str,
     method: str,
@@ -220,7 +185,7 @@ def _staleness_warning(active_config: pd.Series) -> str | None:
     stale_domains = [
         domain
         for domain, built_pulled_at in vintage.items()
-        if (domain_manifest_entry(domain) or {}).get("pulled_at") != built_pulled_at
+        if snapshot.pulled_at(domain) != built_pulled_at
     ]
     if not stale_domains:
         return None
@@ -293,19 +258,8 @@ if board.empty:
     st.info("No correlations match this filter. Relax min_overlap or the domain/transform/method filters.")
     st.stop()
 
-board["label_a"] = [
-    _label_lookup(d).get(v, v) for d, v in zip(board["domain_a"], board["var_a"])
-]
-board["label_b"] = [
-    _label_lookup(d).get(v, v) for d, v in zip(board["domain_b"], board["var_b"])
-]
-board = pd.concat(
-    [
-        board,
-        _merge_variable_details(board, "domain_a", "var_a", "_a"),
-        _merge_variable_details(board, "domain_b", "var_b", "_b"),
-    ],
-    axis=1,
+board, _ = attach_variable_metadata(
+    board, lambda domain_code: _domain_metadata(domain_code, snapshot.revision([domain_code]))
 )
 
 st.caption(
@@ -480,9 +434,13 @@ row_flag_filter_raw = row.get("flag_filter")
 row_flag_filter = DEFAULT_FLAG_FILTER if pd.isna(row_flag_filter_raw) else row_flag_filter_raw
 
 try:
+    pair_revision = snapshot.revision(
+        {variable_a[0], variable_b[0]}, exclude_aggregates=row_exclude_aggregates
+    )
     values_a, values_b, observation_keys = _pair_series(
         variable_a,
         variable_b,
+        pair_revision,
         row_exclude_aggregates,
         row["transform"],
         row["method"],
@@ -544,7 +502,7 @@ if row["method"] == "spearman":
     # (review item C) - a second, independent way to compute this row's
     # Spearman r, worth showing alongside the stored (approximate) one.
     raw_values_a, raw_values_b, raw_keys = _pair_series(
-        variable_a, variable_b, row_exclude_aggregates, row["transform"], "pearson", row_winsorize,
+        variable_a, variable_b, pair_revision, row_exclude_aggregates, row["transform"], "pearson", row_winsorize,
         row_year_from, row_year_to, row_area_codes, row_flag_filter,
     )
     exact_r = exact_spearman(scatter_dataframe(raw_values_a, raw_values_b, raw_keys))
