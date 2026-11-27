@@ -630,3 +630,75 @@ def test_home_page_detail_panel_shows_country_names_flags_and_lagged_r(monkeypat
     assert detail_r == pytest.approx(ranked_r, abs=1e-3)
     if lag:
         assert f"candidate lagged by **{lag} year(s)**" in detail_caption
+
+
+# --- v0.9.0 milestone 3 -------------------------------------------------------
+
+
+def test_home_page_candidate_filters_narrow_table_and_selection(monkeypatch, tmp_path):
+    _seed_qcl_only(monkeypatch, tmp_path)
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    hide = next(cb for cb in at.sidebar.checkbox if "related by definition" in cb.label)
+    hide.set_value(False).run(timeout=30)
+    _select_target_containing(at, "Production - Wheat")
+    full = at.dataframe[0].value
+    assert len(full) >= 2
+
+    search = next(ti for ti in at.text_input if ti.label == "Candidate search")
+    search.input("maize").run(timeout=30)
+    assert not at.exception
+    shown = at.dataframe[0].value
+    assert len(shown) >= 1 and shown["label"].str.lower().str.contains("maize").all()
+    # st.badge renders as badge Markdown in AppTest.
+    assert any(f"Showing {len(shown)} of {len(full)} correlates" in m.value for m in at.markdown)
+
+    # The selection maps to the filtered table's row, not the unfiltered one.
+    _select_ranked_row(at, 0)
+    at.run(timeout=30)
+    assert not at.exception
+    assert "Maize" in " ".join(m.value for m in at.markdown if "**" in m.value)
+
+    search.input("").run(timeout=30)
+    sign = next(sc for sc in at.get("segmented_control") if sc.label == "Sign")
+    sign.set_value("Negative (−)").run(timeout=30)
+    assert not at.exception
+    assert (at.dataframe[0].value["r"] < 0).all()
+
+
+def test_home_page_pair_inspector_has_transform_robustness_tab(monkeypatch, tmp_path):
+    _seed_qcl_only(monkeypatch, tmp_path)
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    _select_target_containing(at, "Production - Wheat")
+    _select_ranked_row(at, 0)
+    at.run(timeout=30)
+    assert not at.exception
+    assert "Transform robustness" in [t.label for t in at.tabs]
+    robustness = next(df.value for df in at.dataframe if list(df.value.columns) == ["transform", "method", "r", "n"])
+    assert set(robustness["transform"]) >= {"levels", "logdiff", "within_log"}
+
+
+def test_home_page_backtest_chart_and_export(monkeypatch, tmp_path):
+    import faostat_corr.app.export as export_module
+
+    _seed_qcl_only(monkeypatch, tmp_path)
+    captured = []
+    real_build_about_sheet = export_module.build_about_sheet
+
+    def _capturing(config, notes):
+        captured.append(dict(config))
+        return real_build_about_sheet(config, notes)
+
+    monkeypatch.setattr(export_module, "build_about_sheet", _capturing)
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    _select_target_containing(at, "Production - Wheat")
+    candidates = next(ms for ms in at.multiselect if "Candidates to test" in ms.label)
+    candidates.select(("QCL", "5510", "56")).run(timeout=30)
+    assert not at.exception
+    backtest_about = [c for c in captured if "holdout scheme" in c]
+    assert backtest_about and backtest_about[-1]["holdout scheme"] == "random"
+    assert backtest_about[-1]["seed"] == 0
+    labels = [b.label for b in at.get("download_button")]
+    assert labels.count("Download CSV") >= 2

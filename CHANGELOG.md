@@ -4,6 +4,14 @@ All notable changes to this project are recorded here. Versions follow [Semantic
 
 ## 0.9.0 - 2026-11-27
 
+### Added - analytics and workflow (v0.9.0 milestone 3)
+
+- **Transform robustness check** in the Pair Inspector: the pair's r under levels, log, logdiff, growth, diff, within and within_log, plus exact Spearman on levels and logdiff, from a single data load (`app.rebuild.transform_robustness_table`). It comes with a diverging bar chart and a plain-English reading, for example "Likely a trend or scale artefact" when r is high in levels but near zero after logdiff and within_log (`robustness_note`).
+- **Filter candidates** on the Explorer, after ranking: candidate domains, a label search, the sign of r, FDR < 5% only, and minimum gap fill and official shares. A badge shows "Showing X of Y correlates"; row selection and exports follow the filtered table, and the export's `About` sheet records the active filters.
+- **Leaderboard filters:** a cross-domain-only toggle and a sign filter, both applied in SQL before the row limit (`leaderboard(cross_domain_only=..., sign=...)`), plus a variable search over the loaded rows.
+- **Backtest comparison chart:** MdAPE for each candidate's models against the best target-only baseline, with coverage beside each bar, and CSV/Excel export of the backtest table with its target, holdout scheme, seed, lag and scope.
+- **Cache status** panel in the Explorer sidebar: each cached domain's last pull, source, whether the cache has observation flags (`domain_has_flags`, which reads the parquet schema only) and an area registry. The Leaderboard's configuration details also show how many configurations the store holds.
+
 ### Changed - dashboard UI/UX (v0.9.0 milestone 2)
 
 - **Theme and header.** A calm, high-contrast theme in `.streamlit/config.toml` (no FAO branding). Each page has a one-line subtitle and a "How to interpret" popover (transforms, a confidence checklist and a metric glossary) in place of repeated caveat captions.

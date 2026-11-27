@@ -5,9 +5,13 @@ import streamlit as st
 
 from faostat_corr.app.components import (
     EXPLORER_PRESETS,
+    SIGN_OPTIONS,
     PairConfig,
+    active_filter_summary,
+    cache_status_table,
     column_config_for,
     domain_freshness_table,
+    filter_candidates,
     freshness_summary,
     render_correlation_controls,
     render_export_buttons,
@@ -17,6 +21,7 @@ from faostat_corr.app.components import (
     render_scope_controls,
 )
 from faostat_corr.app.export import build_about_sheet, package_version, with_provenance
+from faostat_corr.app.plotting import backtest_comparison_chart
 from faostat_corr.app.rebuild import transform_values
 from faostat_corr.domains import domain_help, domain_label
 from faostat_corr.engine.backtest import DEFAULT_SEED as BACKTEST_SEED
@@ -178,6 +183,17 @@ with st.sidebar:
     st.header("Correlation settings")
     settings = render_correlation_controls(PAGE)
     render_reset_button(PAGE)
+    with st.expander("Cache status", icon=":material/database:"):
+        status = cache_status_table(cached_domains)
+        st.caption(
+            f"{len(cached_domains)} cached domain(s); "
+            f"{int(status['Flags'].sum())} with observation flags, "
+            f"{int(status['Area registry'].sum())} with an area registry."
+        )
+        st.table(
+            status.set_index("Domain")[["Last pulled (UTC)", "Source", "Flags", "Area registry", "Status"]],
+            alt="Cached domains and what each cache contains",
+        )
 
 if not domains:
     st.warning("Select at least one domain to explore.")
@@ -477,15 +493,54 @@ if target is not None:
         "of those a candidate is present for. Select a row to inspect the pair."
     )
 
+    # Post-ranking filters (v0.9.0 milestone 3): narrow the ranked list
+    # without recomputing it. `shown` is what the table, the selection and the
+    # export all use, in the same order.
+    candidate_domains = sorted({v[0] for v in ranked["variable_id"]})
+    with st.expander("Filter candidates", icon=":material/filter_list:", expanded=False):
+        filter_row = st.columns([2, 2, 2], vertical_alignment="bottom")
+        chosen_domains = filter_row[0].multiselect(
+            "Candidate domains", candidate_domains, default=candidate_domains, format_func=domain_label,
+            key=f"{PAGE}_filter_domains",
+        )
+        search = filter_row[1].text_input(
+            "Candidate search", placeholder="e.g. fertilizer", key=f"{PAGE}_filter_search"
+        )
+        sign = filter_row[2].segmented_control(
+            "Sign", SIGN_OPTIONS, default=SIGN_OPTIONS[0], key=f"{PAGE}_filter_sign"
+        ) or SIGN_OPTIONS[0]
+        threshold_row = st.columns([2, 2, 2], vertical_alignment="bottom")
+        significant_only = threshold_row[0].checkbox("FDR < 5% only", key=f"{PAGE}_filter_significant")
+        min_gap_fill = 0.0
+        if target_missing_n > 0:
+            min_gap_fill = threshold_row[1].slider(
+                "Min gap fill %", 0, 100, 0, step=5, key=f"{PAGE}_filter_gap_fill",
+                help="Only candidates present for at least this share of the target's missing cells.",
+            ) / 100
+        min_official = threshold_row[2].slider(
+            "Min official %", 0, 100, 0, step=5, key=f"{PAGE}_filter_official",
+            help="Only candidates whose overlap with the target is at least this share official on both sides.",
+        ) / 100
+    candidate_filters = dict(
+        domains=chosen_domains if set(chosen_domains) != set(candidate_domains) else None,
+        search=search,
+        sign=sign,
+        significant_only=significant_only,
+        min_gap_fill=min_gap_fill or None,
+        min_official=min_official or None,
+    )
+    shown = filter_candidates(ranked, **candidate_filters)
+
     with st.container(horizontal=True, vertical_alignment="bottom"):
         preset = st.segmented_control(
             "Table view", list(EXPLORER_PRESETS), default="Imputation focus", key=f"{PAGE}_preset",
         ) or "Imputation focus"
+        st.badge(f"Showing {len(shown):,} of {len(ranked):,} correlates", icon=":material/filter_alt:")
     # The table receives every display column (so exports and tests see the
     # full frame) and column_order picks the preset's subset. The selection
-    # below indexes `ranked` in the order passed, so nothing is re-sorted.
+    # below indexes `shown` in the order passed, so nothing is re-sorted.
     event = st.dataframe(
-        ranked[display_columns],
+        shown[display_columns],
         hide_index=True,
         column_order=EXPLORER_PRESETS[preset],
         column_config=column_config_for(display_columns),
@@ -500,7 +555,7 @@ if target is not None:
     # generation provenance attached to every row (review item B6).
     code_columns = ["variable_id", "domain_code", "element_code", "item_code", "element", "item", "unit"]
     codes_by_variable = registry.set_index("variable_id")[code_columns[1:]]
-    export_df = ranked[[*display_columns, "p_value", "variable_id"]].join(codes_by_variable, on="variable_id")
+    export_df = shown[[*display_columns, "p_value", "variable_id"]].join(codes_by_variable, on="variable_id")
     export_df["target"] = labels_lookup.get(target, str(target))
     export_df["target_variable_id"] = str(target)
     export_df = with_provenance(export_df, export_package_version)
@@ -522,6 +577,7 @@ if target is not None:
         "min_variable_coverage": min_variable_coverage,
         "min_overlap": int(min_overlap),
         "hide_mechanical": hide_mechanical,
+        **{f"candidate filter: {k}": v for k, v in active_filter_summary(**candidate_filters).items()},
         "data_vintage (domain: cache pulled_at)": ", ".join(
             f"{d}={(domain_manifest_entry(d) or {}).get('pulled_at', 'unknown')}" for d in domains
         ),
@@ -554,12 +610,14 @@ if target is not None:
     }
     about = build_about_sheet(config, column_notes)
     with st.container(horizontal=True, vertical_alignment="center"):
-        st.caption(f"{len(ranked):,} correlates · click a column header to sort.", width="stretch")
+        st.caption(f"{len(shown):,} correlates shown · click a column header to sort.", width="stretch")
         render_export_buttons(export_df, about=about, prefix="correlates_of_one")
 
     # Pair inspector, straight under the table it belongs to.
     st.subheader("Pair inspector")
     selected_rows = event.selection.rows if event is not None else []
+    # A selection can outlive a filter change that shrinks the table.
+    selected_rows = [i for i in selected_rows if i < len(shown)]
     if not selected_rows:
         st.info(
             "Select a row in the table above to inspect that pair: scatter with its robust fit, "
@@ -567,7 +625,7 @@ if target is not None:
             icon=":material/ads_click:",
         )
     else:
-        selected = ranked.iloc[selected_rows[0]]
+        selected = shown.iloc[selected_rows[0]]
         candidate = selected["variable_id"]
         area_labels = _scope(
             domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes, flag_filter
@@ -645,6 +703,11 @@ if target is not None:
             )
         backtest_table = combine_backtests(backtest_results)
         if not backtest_table.empty:
+            st.altair_chart(
+                backtest_comparison_chart(backtest_table),
+                width="stretch",
+                alt="MdAPE of each candidate's models against the best target-only baseline",
+            )
             st.dataframe(
                 backtest_table,
                 hide_index=True,
@@ -659,4 +722,33 @@ if target is not None:
                 "are shown once. vs best baseline: MdAPE percentage points below the best baseline "
                 "(positive = better than every baseline)."
                 + (f" Candidates are lagged by {lag} year(s)." if lag else "")
+            )
+            backtest_config = {
+                "generated_at": None,
+                "package_version": export_package_version,
+                "target": labels_lookup.get(target, str(target)),
+                "target_variable_id": str(target),
+                "holdout scheme": backtest_scheme,
+                "seed": BACKTEST_SEED,
+                "candidate lag (years)": lag,
+                "domains (scope)": domains,
+                "year_from": year_from,
+                "year_to": year_to,
+                "area_codes (custom scope)": list(area_codes) if area_codes else "(none - all areas)",
+                "flag_filter": flag_filter,
+                "exclude_aggregates": exclude_aggregates,
+                "min_variable_coverage": min_variable_coverage,
+            }
+            backtest_export = with_provenance(backtest_table, export_package_version)
+            backtest_config["generated_at"] = backtest_export["generated_at"].iloc[0]
+            backtest_notes = {
+                "mae": "Mean absolute error on the holdout, in the target's own units.",
+                "mdape": "Median absolute percentage error on the holdout (lower is better).",
+                "coverage": "Share of holdout cells the method could predict.",
+                "beats_best_baseline_pp": "MdAPE points below the best target-only baseline (positive = better).",
+            }
+            render_export_buttons(
+                backtest_export,
+                about=build_about_sheet(backtest_config, backtest_notes),
+                prefix="backtest",
             )

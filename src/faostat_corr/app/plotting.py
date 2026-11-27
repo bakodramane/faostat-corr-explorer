@@ -636,3 +636,85 @@ def heatmap_chart(
         )
     size = max(360, 28 * n_variables)
     return alt.layer(*layers).properties(height=size)
+
+
+def transform_robustness_chart(table: pd.DataFrame, active_transform: str, active_method: str) -> alt.LayerChart:
+    """Horizontal diverging bars of one pair's r under each transform (a
+    `transform_robustness_table`), on a fixed [-1, 1] axis with a rule at 0;
+    the transform/method currently active on the page is drawn darker."""
+    frame = table.copy()
+    frame["setting"] = [
+        f"{t} · {'Spearman' if m == 'spearman' else 'Pearson'}" for t, m in zip(frame["transform"], frame["method"])
+    ]
+    frame["active"] = [
+        "Active setting" if (t == active_transform and m == active_method) else "Other"
+        for t, m in zip(frame["transform"], frame["method"])
+    ]
+    bars = (
+        alt.Chart(frame)
+        .mark_bar()
+        .encode(
+            y=alt.Y(
+                "setting:N", title=None, sort=list(frame["setting"]),
+                axis=alt.Axis(labelLimit=220, labelOverlap=False),
+            ),
+            x=alt.X("r:Q", title="r", scale=alt.Scale(domain=[-1, 1])),
+            color=alt.Color(
+                "active:N",
+                title=None,
+                scale=alt.Scale(domain=["Active setting", "Other"], range=["#0B5CAD", "#9DB7D5"]),
+                legend=alt.Legend(orient="top"),
+            ),
+            tooltip=[
+                alt.Tooltip("transform:N", title="Transform"),
+                alt.Tooltip("method:N", title="Method"),
+                alt.Tooltip("r:Q", format=".3f"),
+                alt.Tooltip("n:Q", title="n"),
+            ],
+        )
+    )
+    zero = alt.Chart(pd.DataFrame({"x": [0.0]})).mark_rule(color=REFERENCE_COLOUR).encode(x="x:Q")
+    return alt.layer(bars, zero).properties(height=max(180, 26 * len(frame)))
+
+
+def backtest_comparison_chart(table: pd.DataFrame) -> alt.LayerChart:
+    """Horizontal bars of MdAPE (%) for each candidate's fitted models from
+    a `combine_backtests` table, lower being better, with a dashed rule at
+    the best target-only baseline's MdAPE. Coverage is in the tooltip and
+    written beside each bar."""
+    from faostat_corr.engine.backtest import BASELINE_LABEL
+
+    models = table[table["candidate"] != BASELINE_LABEL].copy()
+    models["model"] = [f"{truncate_label(c, 50)} · {m}" for c, m in zip(models["candidate"], models["method"])]
+    models["coverage_label"] = [
+        "" if pd.isna(c) else f"coverage {c:.0%}" for c in models["coverage"]
+    ]
+    bars = (
+        alt.Chart(models)
+        .mark_bar(color=POINT_COLOURS[0])
+        .encode(
+            y=alt.Y(
+                "model:N", title=None, sort=list(models["model"]),
+                axis=alt.Axis(labelLimit=320, labelOverlap=False),
+            ),
+            x=alt.X("mdape:Q", title="MdAPE (%) - lower is better"),
+            tooltip=[
+                alt.Tooltip("candidate:N", title="Candidate"),
+                alt.Tooltip("method:N", title="Model"),
+                alt.Tooltip("mdape:Q", format=".1f", title="MdAPE (%)"),
+                alt.Tooltip("coverage:Q", format=".0%", title="Coverage"),
+            ],
+        )
+    )
+    labels = bars.mark_text(align="left", dx=4, fontSize=11, color="#1C2430").encode(text="coverage_label:N")
+    layers = [bars, labels]
+    baselines = table[table["candidate"] == BASELINE_LABEL]
+    best = baselines["mdape"].min(skipna=True) if not baselines.empty else np.nan
+    if pd.notna(best):
+        rule_df = pd.DataFrame({"mdape": [float(best)], "label": [f"Best baseline {best:.1f}%"]})
+        layers.append(
+            alt.Chart(rule_df)
+            .mark_rule(color="#D62728", strokeDash=[6, 3], strokeWidth=2)
+            .encode(x="mdape:Q", tooltip=[alt.Tooltip("label:N", title="Reference")])
+        )
+    return alt.layer(*layers).properties(height=max(120, 34 * len(models)))
