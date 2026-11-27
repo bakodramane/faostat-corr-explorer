@@ -95,19 +95,33 @@ def _patch_data_dir(monkeypatch, tmp_path):
 
 
 def _capture_export_df(monkeypatch) -> dict:
-    """See tests/test_leaderboard_page.py's helper of the same name: patches
-    export.to_csv_bytes (re-imported fresh into the page's namespace on
-    every AppTest .run()) to record the exact DataFrame handed to it, since
-    neither a download_button's `data=` bytes nor this page's export_df are
-    otherwise inspectable through AppTest."""
-    captured: dict = {}
+    """Patches export.with_provenance - the last step before the export
+    frame is handed to the (lazy) download buttons - to record the exact
+    DataFrame the page exports. Also records any eager call to the CSV or
+    Excel serialisers, which must not run on an ordinary page load
+    (v0.9.0: the download buttons pass callables, so bytes are produced
+    only on click)."""
+    captured: dict = {"serialised": []}
+    real_with_provenance = export_module.with_provenance
     real_to_csv_bytes = export_module.to_csv_bytes
+    real_to_excel_bytes = export_module.to_excel_bytes
 
-    def _capturing_to_csv_bytes(df):
-        captured["export_df"] = df.copy()
+    def _capturing_with_provenance(df, version):
+        result = real_with_provenance(df, version)
+        captured["export_df"] = result.copy()
+        return result
+
+    def _recording_to_csv_bytes(df):
+        captured["serialised"].append("csv")
         return real_to_csv_bytes(df)
 
-    monkeypatch.setattr(export_module, "to_csv_bytes", _capturing_to_csv_bytes)
+    def _recording_to_excel_bytes(df, about=None):
+        captured["serialised"].append("xlsx")
+        return real_to_excel_bytes(df, about=about)
+
+    monkeypatch.setattr(export_module, "with_provenance", _capturing_with_provenance)
+    monkeypatch.setattr(export_module, "to_csv_bytes", _recording_to_csv_bytes)
+    monkeypatch.setattr(export_module, "to_excel_bytes", _recording_to_excel_bytes)
     return captured
 
 
@@ -197,6 +211,7 @@ def test_heatmap_page_export_carries_codes_and_unit_for_both_sides(monkeypatch, 
     assert not at.exception
 
     export_df = captured["export_df"]
+    assert captured["serialised"] == []
     assert len(export_df) == 3  # C(3,2) Production pairs, matching the table above
     assert (export_df["element_code_a"] == "5510").all()
     assert (export_df["element_code_b"] == "5510").all()
@@ -236,3 +251,47 @@ def test_heatmap_page_year_and_area_scope_narrow_n(monkeypatch, tmp_path):
     area_scoped_pairs = at.dataframe[0].value
     assert (area_scoped_pairs["n"] < year_scoped_pairs["n"]).all()
     assert "2 custom area(s)" in " ".join(c.value for c in at.caption)
+
+
+# --- v0.9.0 -----------------------------------------------------------------
+
+
+def test_heatmap_page_reads_domain_parquet_once(monkeypatch, tmp_path):
+    """The registry and the matrix come from one cached build_scope call,
+    not two separate parquet reads."""
+    _seed_cache(monkeypatch, tmp_path)
+    import faostat_corr.transform.scope as scope_module
+
+    calls: list[str] = []
+    real_load_raw = scope_module.load_raw
+
+    def _counting_load_raw(domain_code):
+        calls.append(domain_code)
+        return real_load_raw(domain_code)
+
+    monkeypatch.setattr(scope_module, "load_raw", _counting_load_raw)
+    at = AppTest.from_file(str(HEATMAP_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+    assert calls == ["QCL"]
+
+
+def test_heatmap_page_flag_filter_on_legacy_cache_shows_error(monkeypatch, tmp_path):
+    _seed_cache(monkeypatch, tmp_path)  # _sample_raw has no Flag column
+    at = AppTest.from_file(str(HEATMAP_PATH), default_timeout=30)
+    at.run()
+    flag_select = next(sb for sb in at.sidebar.selectbox if sb.label == "Observation flag filter")
+    flag_select.select("official_only").run(timeout=30)
+    assert not at.exception
+    assert "faostat-corr build --domain QCL" in " ".join(e.value for e in at.error)
+
+
+def test_heatmap_page_rejects_inverted_year_range(monkeypatch, tmp_path):
+    _seed_cache(monkeypatch, tmp_path)
+    at = AppTest.from_file(str(HEATMAP_PATH), default_timeout=30)
+    at.run()
+    year_inputs = {ni.label: ni for ni in at.sidebar.number_input}
+    year_inputs["Year from"].set_value(2012)
+    year_inputs["Year to"].set_value(2005).run(timeout=30)
+    assert not at.exception
+    assert any("Year from must be less than or equal to Year to" in w.value for w in at.warning)

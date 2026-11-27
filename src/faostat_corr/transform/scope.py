@@ -16,7 +16,7 @@ exactly as filter_by_variable_coverage defines it.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
@@ -49,6 +49,10 @@ class Scope:
     wide: WideMatrix
     registry: pd.DataFrame | None = None  # build_variable_registry output, if requested
     official: np.ndarray | None = None  # build_official_matrix output, if requested
+    # Area code -> country/area name, from the raw "Area" column of every
+    # loaded domain (v0.9.0). Built from the filtered rows, so it never needs
+    # an area registry and works with aggregates included too.
+    area_labels: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -95,6 +99,7 @@ def build_scope(
     area_registry = load_area_registry_multi(domains) if exclude_aggregates else None
 
     parts: list[_DomainPart] = []
+    area_labels: dict[str, str] = {}
     grid_keys: list[pd.DataFrame] = []
     value_counts: list[pd.Series] = []
     for domain_code in domains:
@@ -108,6 +113,7 @@ def build_scope(
         )
         if raw.empty:
             continue
+        area_labels.update(area_labels_from_raw(raw))
         if min_variable_coverage > 0.0:
             grid_keys.append(raw[["Area Code", "Year"]].drop_duplicates())
             value_counts.append(raw.groupby(VARIABLE_COLUMNS)["Value"].count())
@@ -124,7 +130,17 @@ def build_scope(
     if min_variable_coverage > 0.0 and parts:
         parts = _apply_variable_coverage(parts, grid_keys, value_counts, min_variable_coverage)
 
-    return _join_parts(parts, with_registry=with_registry, with_official=with_official)
+    scope = _join_parts(parts, with_registry=with_registry, with_official=with_official)
+    return Scope(wide=scope.wide, registry=scope.registry, official=scope.official, area_labels=area_labels)
+
+
+def area_labels_from_raw(raw: pd.DataFrame) -> dict[str, str]:
+    """Area code -> area name from a raw long-format frame's "Area Code" and
+    "Area" columns; empty if the frame has no "Area" column."""
+    if "Area" not in raw.columns or "Area Code" not in raw.columns:
+        return {}
+    pairs = raw[["Area Code", "Area"]].drop_duplicates(subset="Area Code").dropna()
+    return dict(zip(pairs["Area Code"].astype(str), pairs["Area"].astype(str)))
 
 
 def _apply_variable_coverage(

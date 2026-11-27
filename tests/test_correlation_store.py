@@ -518,3 +518,57 @@ def test_export_store_to_parquet_creates_missing_parent_directories(tmp_path):
     export_store_to_parquet(conn, out_path)
 
     assert out_path.exists()
+
+
+# --- deduplicate mirrored pairs (v0.9.0) -------------------------------------
+
+
+def _mirrored_store(tmp_path) -> duckdb.DuckDBPyConnection:
+    """_sample_block holds (wheat, maize) and (maize, wheat) - the same
+    unordered pair written once from each side's own top-K - plus a
+    cross-domain QCL -> RL row and its RL -> QCL mirror."""
+    conn = open_store(tmp_path / "corr.duckdb")
+    block = pd.concat(
+        [
+            _sample_block(),
+            pd.DataFrame(
+                {"var_a": [("RL", "5110", "15")], "var_b": [("QCL", "5510", "15")], "r": [-0.8], "n": [40]}
+            ),
+        ],
+        ignore_index=True,
+    )
+    write_topk_block(
+        conn, block, method="pearson", transform="growth", config_hash="abc123",
+        exclude_aggregates=True, min_variable_coverage=0.0,
+    )
+    return conn
+
+
+def test_leaderboard_deduplicates_mirrored_pairs_by_default(tmp_path):
+    conn = _mirrored_store(tmp_path)
+    board = leaderboard(conn)
+    assert len(board) == 2
+    pairs = {frozenset([(a, va), (b, vb)]) for a, va, b, vb in board[["domain_a", "var_a", "domain_b", "var_b"]].values}
+    assert len(pairs) == 2
+    assert len(leaderboard(conn, deduplicate=False)) == 4
+
+
+def test_leaderboard_deduplicates_before_applying_limit(tmp_path):
+    conn = _mirrored_store(tmp_path)
+    # Undeduplicated, the two |r| = 0.9 mirror rows would fill a limit of 2.
+    assert len(leaderboard(conn, limit=2, deduplicate=False)["r"].abs().unique()) == 1
+    board = leaderboard(conn, limit=2)
+    assert sorted(board["r"].abs().round(3)) == [0.8, 0.9]
+
+
+def test_leaderboard_asymmetric_domain_filter_keeps_direction(tmp_path):
+    conn = _mirrored_store(tmp_path)
+    forward = leaderboard(conn, domain_a="QCL", domain_b="RL")
+    backward = leaderboard(conn, domain_a="RL", domain_b="QCL")
+    assert list(forward["domain_a"]) == ["QCL"]
+    assert list(backward["domain_a"]) == ["RL"]
+
+
+def test_leaderboard_deduplicate_does_not_merge_across_configs(tmp_path):
+    conn = _store_with_two_configs(tmp_path)
+    assert len(leaderboard(conn)) == 2

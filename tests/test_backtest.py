@@ -182,3 +182,52 @@ def test_empty_target_returns_empty_result():
     result = run_backtest(target, predictor, keys, scheme="random", seed=0)
     assert result.empty
     assert list(result.columns) == ["method", "mae", "mdape", "coverage"]
+
+
+# --- lag and combine_backtests (v0.9.0) --------------------------------------
+
+
+def test_run_backtest_lag_pairs_target_with_lagged_predictor():
+    """A predictor that leads the target by exactly one year is a perfect
+    ratio predictor only once it is lagged by one year."""
+    keys = _observation_keys()
+    leading = {(area, year): 100.0 + 7 * _AREAS.index(area) + (year - 2000) ** 1.5 for area, year in keys}
+    predictor = np.array([leading[k] for k in keys])
+    target = np.array([2.0 * leading.get((a, y - 1), np.nan) for a, y in keys])
+
+    unlagged = run_backtest(target, predictor, keys, scheme="random", seed=1).set_index("method")
+    lagged = run_backtest(target, predictor, keys, scheme="random", seed=1, lag=1).set_index("method")
+    assert lagged.loc["ratio", "mdape"] == pytest.approx(0.0, abs=1e-9)
+    assert unlagged.loc["ratio", "mdape"] > lagged.loc["ratio", "mdape"]
+
+
+def test_combine_backtests_shows_baselines_once_and_scores_models():
+    from faostat_corr.engine.backtest import BASELINE_LABEL, combine_backtests
+
+    first = pd.DataFrame(
+        {
+            "method": ["ratio", "log_linear", "carry_forward", "linear_interpolation"],
+            "mae": [1.0, 2.0, 3.0, 4.0],
+            "mdape": [5.0, 12.0, 10.0, 8.0],
+            "coverage": [1.0, 1.0, 1.0, 1.0],
+        }
+    )
+    second = first.assign(mdape=[9.0, 7.0, 10.0, 8.0])
+    combined = combine_backtests({"Cand A": first, "Cand B": second, "Empty": pd.DataFrame()})
+
+    baseline_rows = combined[combined["candidate"] == BASELINE_LABEL]
+    assert list(baseline_rows["method"]) == ["carry_forward", "linear_interpolation"]
+    assert baseline_rows["beats_best_baseline_pp"].isna().all()
+    assert list(combined["candidate"]) == [BASELINE_LABEL] * 2 + ["Cand A"] * 2 + ["Cand B"] * 2
+
+    scores = combined.set_index(["candidate", "method"])["beats_best_baseline_pp"]
+    # Best baseline MdAPE is 8.0.
+    assert scores[("Cand A", "ratio")] == pytest.approx(3.0)
+    assert scores[("Cand A", "log_linear")] == pytest.approx(-4.0)
+    assert scores[("Cand B", "log_linear")] == pytest.approx(1.0)
+
+
+def test_combine_backtests_empty_input_returns_empty_frame():
+    from faostat_corr.engine.backtest import combine_backtests
+
+    assert combine_backtests({}).empty
