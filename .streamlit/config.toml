@@ -1,0 +1,12 @@
+# Calm, high-contrast analytical theme for the dashboard (no FAO branding).
+# Loaded when the app is started from the repository root, e.g.
+#   streamlit run src/faostat_corr/app/Home.py
+[theme]
+base = "light"
+primaryColor = "#0B5CAD"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F4F6F9"
+textColor = "#1C2430"
+font = "sans serif"
+# Keeps KPI values such as a confidence interval on one line in five-column strips.
+metricValueFontSize = "1.6rem"

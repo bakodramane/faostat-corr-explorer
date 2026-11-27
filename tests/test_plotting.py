@@ -6,13 +6,18 @@ import pandas as pd
 from faostat_corr.app.plotting import (
     cap_variables_for_heatmap,
     country_correlation_histogram,
+    country_time_series_chart,
+    country_time_series_frame,
     exact_spearman,
     heatmap_chart,
     heatmap_dataframe,
+    indexed_series,
     indexed_time_series,
+    order_variables_for_heatmap,
     recompute_r_n,
     residual_highlighted_scatter,
     scatter_dataframe,
+    short_heatmap_labels,
 )
 from faostat_corr.transform.transforms import rank_transform
 
@@ -229,43 +234,144 @@ def test_heatmap_chart_pins_colour_scale_to_full_correlation_range():
     cell_df = heatmap_dataframe(r, n, variables, labels)
 
     spec = heatmap_chart(cell_df).to_dict()
-    color_scale = spec["encoding"]["color"]["scale"]
+    color_layers = [layer for layer in spec["layer"] if "color" in layer.get("encoding", {})
+                    and "scale" in layer["encoding"]["color"]]
+    assert len(color_layers) == 1
+    color_scale = color_layers[0]["encoding"]["color"]["scale"]
 
     assert color_scale["domain"] == [-1, 1]
     assert color_scale["domainMid"] == 0
     assert color_scale["scheme"] == "redblue"
 
 
-def test_residual_highlighted_scatter_adds_a_second_layer_for_flagged_points():
+def _layer_data(spec: dict, layer: dict) -> list[dict]:
+    return spec["datasets"][layer["data"]["name"]] if "data" in layer else spec["datasets"][spec["data"]["name"]]
+
+
+def test_residual_highlighted_scatter_marks_flagged_points_with_a_legend():
     scatter = pd.DataFrame(
         {"area": ["A", "B", "C"], "year": [2000, 2001, 2002], "x": [1.0, 2.0, 3.0], "y": [2.0, 4.0, 60.0]}
     )
     flagged = pd.DataFrame({"area": ["C"], "year": [2002]})
 
-    chart = residual_highlighted_scatter(scatter, flagged)
-    spec = chart.to_dict()
+    spec = residual_highlighted_scatter(scatter, flagged, x_label="Target", y_label="Candidate").to_dict()
+    points = spec["layer"][0]
+    data = _layer_data(spec, points)
+    statuses = {row["area"]: row["status"] for row in data}
+    assert statuses == {"A": "Normal observation", "B": "Normal observation", "C": "Top residual outlier"}
+    assert points["encoding"]["color"]["scale"]["domain"] == ["Normal observation", "Top residual outlier"]
+    assert points["encoding"]["x"]["title"] == "Target"
+    assert points["encoding"]["y"]["title"] == "Candidate"
+    # .interactive() zoom/pan: Altair hoists the scale-binding param to the
+    # top of a layered spec.
+    assert any(param.get("bind") == "scales" for param in spec.get("params", []))
 
-    assert len(spec["layer"]) == 2
-    highlight_dataset_name = spec["layer"][1]["data"]["name"]
-    highlight_data = spec["datasets"][highlight_dataset_name]
-    assert len(highlight_data) == 1
-    assert highlight_data[0]["area"] == "C"
 
-
-def test_residual_highlighted_scatter_is_a_single_layer_when_nothing_flagged():
-    scatter = pd.DataFrame({"area": ["A"], "year": [2000], "x": [1.0], "y": [2.0]})
+def test_residual_highlighted_scatter_nothing_flagged_and_reference_layers():
+    scatter = pd.DataFrame(
+        {"area": ["A", "B"], "year": [2000, 2001], "x": [-1.0, 2.0], "y": [1.0, 3.0], "area_name": ["Aa", "Bb"]}
+    )
     flagged = pd.DataFrame(columns=["area", "year"])
+    spec = residual_highlighted_scatter(scatter, flagged, fit_slope=1.0, fit_intercept=0.5).to_dict()
+    assert {row["status"] for row in _layer_data(spec, spec["layer"][0])} == {"Normal observation"}
+    # points + x = 0 rule (x spans zero; y doesn't) + fit line
+    assert len(spec["layer"]) == 3
+    tooltip_titles = [t["title"] for t in spec["layer"][0]["encoding"]["tooltip"]]
+    assert tooltip_titles[0] == "Country"
 
-    chart = residual_highlighted_scatter(scatter, flagged)
-    spec = chart.to_dict()
 
-    assert "layer" not in spec
-
-
-def test_country_correlation_histogram_bins_the_r_values():
+def test_country_correlation_histogram_fixed_axis_integer_counts_and_rules():
     per_country_r = np.array([0.1, 0.5, 0.9, -0.3])
-    chart = country_correlation_histogram(per_country_r).to_dict()
+    spec = country_correlation_histogram(per_country_r, pooled_r=0.4, median_r=0.3).to_dict()
+    bars = spec["layer"][0]
+    assert bars["encoding"]["x"]["field"] == "r"
+    assert bars["encoding"]["x"]["bin"] == {"extent": [-1, 1], "step": 0.1}
+    assert bars["encoding"]["x"]["scale"]["domain"] == [-1, 1]
+    assert bars["encoding"]["y"]["aggregate"] == "count"
+    assert bars["encoding"]["y"]["axis"]["tickMinStep"] == 1
+    assert bars["encoding"]["y"]["axis"]["format"] == "d"
+    rules = _layer_data(spec, spec["layer"][1])
+    assert {row["kind"] for row in rules} == {"zero", "pooled", "median"}
+    assert next(row["value"] for row in rules if row["kind"] == "pooled") == 0.4
 
-    assert chart["encoding"]["x"]["field"] == "r"
-    assert chart["encoding"]["x"]["bin"]["maxbins"] == 20
-    assert chart["encoding"]["y"]["aggregate"] == "count"
+
+def test_country_correlation_histogram_without_pooled_r_has_only_zero_rule():
+    spec = country_correlation_histogram(np.array([0.2, 0.3])).to_dict()
+    assert [row["kind"] for row in _layer_data(spec, spec["layer"][1])] == ["zero"]
+
+
+def test_country_time_series_frame_keeps_gap_years():
+    keys = [("A", 2000), ("A", 2001), ("A", 2002), ("A", 2003), ("B", 2000)]
+    target = np.array([10.0, np.nan, 12.0, np.nan, 5.0])
+    candidate = np.array([1.0, 1.5, np.nan, np.nan, 2.0])
+    frame = country_time_series_frame(target, candidate, keys, "A")
+    assert list(frame["year"]) == [2000, 2001, 2002]  # 2003: both missing
+    assert list(frame["target_gap"]) == [False, True, False]
+
+
+def test_indexed_series_rebases_past_a_zero_base():
+    frame = pd.DataFrame(
+        {"year": [2000, 2001, 2002], "target": [0.0, 10.0, 20.0], "candidate": [5.0, 4.0, 8.0],
+         "target_gap": [False] * 3}
+    )
+    indexed, base_year = indexed_series(frame)
+    assert base_year == 2001
+    assert list(indexed["target"]) == [100.0, 200.0]
+    assert list(indexed["candidate"]) == [100.0, 200.0]
+    empty, none_year = indexed_series(frame.assign(target=0.0))
+    assert empty.empty and none_year is None
+
+
+def test_country_time_series_chart_modes():
+    frame = pd.DataFrame(
+        {"year": [2000, 2001, 2002], "target": [1.0, np.nan, 3.0], "candidate": [2.0, 3.0, 4.0],
+         "target_gap": [False, True, False]}
+    )
+    indexed = country_time_series_chart(frame, mode="indexed", target_label="T", candidate_label="C").to_dict()
+    assert indexed["layer"][1]["encoding"]["x"]["axis"]["format"] == "d"
+    raw = country_time_series_chart(frame, mode="raw", target_label="T", candidate_label="C").to_dict()
+    gap_rows = _layer_data(raw, raw["layer"][0])
+    assert [row["year"] for row in gap_rows] == [2001]
+
+
+def test_short_heatmap_labels_strip_element_and_resolve_collisions():
+    wheat_p, wheat_a, rice_p = ("QCL", "5510", "15"), ("QCL", "5312", "15"), ("QCL", "5510", "27")
+    details = {
+        wheat_p: ("Production", "Wheat", "t"),
+        wheat_a: ("Area harvested", "Wheat", "ha"),
+        rice_p: ("Production", "Rice, paddy", "t"),
+    }
+    single = short_heatmap_labels([wheat_p, rice_p], details, strip_element=True)
+    assert single == {wheat_p: "Wheat (t)", rice_p: "Rice, paddy (t)"}
+    multi = short_heatmap_labels([wheat_p, wheat_a], details, strip_element=False)
+    assert multi == {wheat_p: "Wheat · Production (t)", wheat_a: "Wheat · Area harvested (ha)"}
+    other = ("QCL", "5511", "15")
+    clash = short_heatmap_labels([wheat_p, other], {**details, other: ("P2", "Wheat", "t")}, strip_element=True)
+    assert len(set(clash.values())) == 2
+    assert clash[wheat_p] == "Wheat (t) [5510:15]"
+
+
+def test_order_variables_for_heatmap_groups_correlated_blocks():
+    variables = ["a1", "b1", "a2", "b2"]
+    # a1~a2 and b1~b2 strongly correlated; cross-block weak.
+    r = np.array(
+        [[1.0, 0.1, 0.9, 0.05], [0.1, 1.0, 0.0, -0.95], [0.9, 0.0, 1.0, 0.1], [0.05, -0.95, 0.1, 1.0]]
+    )
+    order = order_variables_for_heatmap(r, variables)
+    assert sorted(order) == sorted(variables)
+    positions = {v: i for i, v in enumerate(order)}
+    assert abs(positions["a1"] - positions["a2"]) == 1
+    assert abs(positions["b1"] - positions["b2"]) == 1
+    assert order_variables_for_heatmap(np.eye(2), ["x", "y"]) == ["x", "y"]
+
+
+def test_heatmap_dataframe_diagonal_and_insufficient_overlap_status():
+    variables = [("QCL", "5510", "15"), ("QCL", "5312", "15")]
+    r = np.array([[1.0, np.nan], [np.nan, 1.0]])
+    n = np.array([[10, 2], [2, 10]])
+    df = heatmap_dataframe(r, n, variables, {}, include_diagonal=True)
+    assert set(df["status"]) == {"Self", "Overlap < min"}
+    spec = heatmap_chart(df, annotate=True).to_dict()
+    assert len(spec["layer"]) == 3
+    assert spec["layer"][0]["mark"]["color"] == "#EEF1F5"
+    assert spec["layer"][1]["encoding"]["x"]["axis"]["labelLimit"] == 260

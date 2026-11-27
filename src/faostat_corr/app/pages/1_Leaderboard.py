@@ -5,10 +5,18 @@ import json
 import pandas as pd
 import streamlit as st
 
-from faostat_corr.app.components import config_label, config_summary, render_export_buttons
+from faostat_corr.app.components import (
+    PairConfig,
+    cached_area_labels,
+    column_config_for,
+    config_label,
+    config_summary,
+    format_utc_timestamp,
+    render_export_buttons,
+    render_page_header,
+    render_pair_inspector,
+)
 from faostat_corr.app.export import build_about_sheet, package_version, with_provenance
-from faostat_corr.app.plotting import exact_spearman, recompute_r_n, scatter_dataframe
-from faostat_corr.app.rebuild import rebuild_pair_series
 from faostat_corr.domains import domain_help, domain_label
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP
 from faostat_corr.storage.cache import DEFAULT_DOMAIN, domain_manifest_entry, load_raw_multi
@@ -17,17 +25,14 @@ from faostat_corr.storage.registry import build_variable_registry
 from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER
 
 ANY = "(any)"
-R_TOLERANCE = 1e-3
+PAGE = "leaderboard"
 export_package_version = package_version()
 
 st.set_page_config(page_title="Leaderboard - FAOSTAT Correlation Explorer", layout="wide")
-st.title("Leaderboard")
-st.caption(
-    "Exploratory only - many high correlations across thousands of pairs arise by "
-    "chance, correlation is not causation, and a strong correlate is a candidate "
-    "predictor, not a guaranteed one. Coverage (n) and stability matter for imputation. "
-    "Populated by `faostat-corr correlate`; each row is one variable's precomputed "
-    "top-K correlates, not a full pairwise scan."
+render_page_header(
+    "Leaderboard",
+    "The strongest stored pairs from `faostat-corr correlate` - each variable's precomputed top-K "
+    "correlates, not a full pairwise scan.",
 )
 
 
@@ -119,49 +124,6 @@ def _merge_variable_details(
     return combined.add_suffix(suffix)
 
 
-@st.cache_data(show_spinner="Loading and transforming the selected pair's series...")
-def _pair_series(
-    variable_a: tuple[str, str, str],
-    variable_b: tuple[str, str, str],
-    exclude_aggregates: bool,
-    transform: str,
-    method: str,
-    winsorize: float,
-    year_from: int | None = None,
-    year_to: int | None = None,
-    area_codes: tuple[str, ...] | None = None,
-    flag_filter: str = DEFAULT_FLAG_FILTER,
-):
-    """Cached wrapper: rebuilds *only the two selected variables'* columns
-    under the row's own stored build configuration (the row-provenance
-    columns on the correlations table), not this page's current widget
-    state - that mismatch is what silently made the scatter's points
-    disagree with the stored r/n before the provenance fix.
-
-    Uses the two-variable path (app.rebuild.rebuild_pair_series) rather than
-    rebuilding the whole domain's ~700+ variable matrix to use two of them:
-    it yields r/n identical to the full path (proven in
-    tests/test_scatter_provenance.py) but renders in a fraction of the time
-    and memory. min_variable_coverage isn't passed - a stored pair already
-    passed it, and it cannot change a surviving pair's values. year_from/
-    year_to/area_codes/flag_filter (review items B4/A1) *are* passed
-    through, unlike coverage: a scope (by area, year, or observation flag)
-    changes which cells a surviving variable's own series carries, so it
-    must be reapplied to reproduce a stored row exactly."""
-    return rebuild_pair_series(
-        variable_a,
-        variable_b,
-        exclude_aggregates=exclude_aggregates,
-        transform=transform,
-        method=method,
-        winsorize=winsorize,
-        year_from=year_from,
-        year_to=year_to,
-        area_codes=list(area_codes) if area_codes else None,
-        flag_filter=flag_filter,
-    )
-
-
 domains = _known_domains()
 if not domains:
     st.info(
@@ -245,10 +207,11 @@ sort_by = st.sidebar.radio(
 )
 limit = st.sidebar.number_input("Rows to show", min_value=10, max_value=5000, value=200, step=10)
 hide_mechanical = st.sidebar.checkbox(
-    "Hide pairs related by definition (yield vs its own production/area, "
-    "the same item across domains, a domain derived from another)",
+    "Hide pairs related by definition",
     value=True,
-    help="Only has an effect against a store built with `--mechanical tag`; "
+    help="Pairs related by construction: a yield against its own production or area, the same "
+    "item across domains, or a domain derived from another. Only has an effect against a store "
+    "built with `--mechanical tag`; "
     "the default `--mechanical exclude` build never stores these pairs in "
     "the first place.",
 )
@@ -308,14 +271,10 @@ with st.expander("Configuration details"):
     st.table(pd.Series(config_summary(active_config), name="Value").rename_axis("Setting"))
 built_at = active_config.get("built_at")
 if not pd.isna(built_at):
-    st.caption(f"Built **{built_at}**.")
+    st.caption(f"Built **{format_utc_timestamp(built_at)}**.")
 staleness_warning = _staleness_warning(active_config)
 if staleness_warning:
     st.warning(staleness_warning)
-st.caption(
-    "New to these numbers? See \"Understanding the correlations\" in the README "
-    "for how to read a coefficient (transform, n, and the limits of pooled correlation)."
-)
 
 display_columns = [
     "label_a",
@@ -403,17 +362,27 @@ about = build_about_sheet(config, column_notes)
 
 render_export_buttons(export_df, about=about, prefix="leaderboard")
 
+on_screen_columns = [c for c in display_columns if c not in ("transform", "method")]
+if hide_mechanical:
+    on_screen_columns.remove("relationship")
 event = st.dataframe(
     board[display_columns],
-    width="stretch",
     hide_index=True,
+    column_order=on_screen_columns,
+    column_config=column_config_for(display_columns),
     on_select="rerun",
     selection_mode="single-row",
+    key=f"{PAGE}_board",
+    alt="Stored correlate pairs ranked by correlation",
 )
 
 selected_rows = event.selection.rows if event is not None else []
+st.subheader("Pair inspector")
 if not selected_rows:
-    st.caption("Select a row above to see a scatter of the two transformed series.")
+    st.info(
+        "Select a row above to inspect that pair under the exact settings it was built with.",
+        icon=":material/ads_click:",
+    )
     st.stop()
 
 row = board.iloc[selected_rows[0]]
@@ -421,8 +390,6 @@ element_a, item_a = row["var_a"].split(":", 1)
 element_b, item_b = row["var_b"].split(":", 1)
 variable_a = (row["domain_a"], element_a, item_a)
 variable_b = (row["domain_b"], element_b, item_b)
-
-st.subheader(f"{row['label_a']} vs {row['label_b']}")
 
 row_exclude_aggregates = row.get("exclude_aggregates")
 row_min_variable_coverage = row.get("min_variable_coverage")
@@ -459,43 +426,6 @@ row_area_codes = None if pd.isna(row_area_scope) else tuple(row_area_scope.split
 row_flag_filter_raw = row.get("flag_filter")
 row_flag_filter = DEFAULT_FLAG_FILTER if pd.isna(row_flag_filter_raw) else row_flag_filter_raw
 
-try:
-    values_a, values_b, observation_keys = _pair_series(
-        variable_a,
-        variable_b,
-        row_exclude_aggregates,
-        row["transform"],
-        row["method"],
-        row_winsorize,
-        row_year_from,
-        row_year_to,
-        row_area_codes,
-        row_flag_filter,
-    )
-except ValueError:
-    st.warning(
-        "One of these variables isn't present in the cache under this row's "
-        "settings (e.g. it only appears in aggregate areas, which this row "
-        "excludes), so it can't be plotted here."
-    )
-    st.stop()
-
-scatter = scatter_dataframe(values_a, values_b, observation_keys)
-recomputed_r, recomputed_n = recompute_r_n(scatter)
-
-r_matches = recomputed_n > 0 and abs(recomputed_r - row["r"]) < R_TOLERANCE
-n_matches = recomputed_n == row["n"]
-
-if not (r_matches and n_matches):
-    st.error(
-        f"Mismatch between the stored value and what these exact settings "
-        f"reproduce: stored r = {row['r']:.4f}, n = {row['n']:,} vs recomputed "
-        f"r = {recomputed_r:.4f}, n = {recomputed_n:,}. Not plotting, since the "
-        "stored value may be from a stale or differently-configured build. "
-        "Rebuild the store with `faostat-corr correlate --force`."
-    )
-    st.stop()
-
 scope_bits = []
 if row_year_from is not None or row_year_to is not None:
     scope_bits.append(f"years {row_year_from or 'any'}-{row_year_to or 'any'}")
@@ -504,37 +434,30 @@ if row_area_codes:
 if row_flag_filter != DEFAULT_FLAG_FILTER:
     scope_bits.append(f"flags: {row_flag_filter}")
 scope_suffix = f", scope = **{', '.join(scope_bits)}**" if scope_bits else ""
-
 st.caption(
-    f"transform = **{row['transform']}**, method = **{row['method']}**, "
-    f"aggregate areas **{'excluded' if row_exclude_aggregates else 'included'}**, "
-    f"min_variable_coverage = **{row_min_variable_coverage:g}**, "
-    f"winsorize = **{row_winsorize:g}**{scope_suffix} - the exact "
-    f"settings this row was built with. r = {row['r']:.3f}, n = {row['n']:,} "
-    f"(recomputed from these {recomputed_n:,} plotted points: "
-    f"r = {recomputed_r:.3f})."
+    f"Rebuilt under the row's own settings: transform = **{row['transform']}**, method = "
+    f"**{row['method']}**, aggregate areas **{'excluded' if row_exclude_aggregates else 'included'}**, "
+    f"min_variable_coverage = **{row_min_variable_coverage:g}**, winsorize = **{row_winsorize:g}**"
+    f"{scope_suffix}. Stored r = {row['r']:.3f}, n = {row['n']:,}; the points are checked against "
+    "these before anything is plotted."
 )
-
-if row["method"] == "spearman":
-    # The stored value ranks each variable's whole column once, then slices
-    # to this pair's overlap (transform.transforms.rank_transform, used for
-    # speed at scale); re-fetching under method="pearson" skips that ranking
-    # step, so `values_a`/`values_b` here are the raw transformed series,
-    # which exact_spearman then ranks only within this pair's own overlap
-    # (review item C) - a second, independent way to compute this row's
-    # Spearman r, worth showing alongside the stored (approximate) one.
-    raw_values_a, raw_values_b, raw_keys = _pair_series(
-        variable_a, variable_b, row_exclude_aggregates, row["transform"], "pearson", row_winsorize,
-        row_year_from, row_year_to, row_area_codes, row_flag_filter,
-    )
-    exact_r = exact_spearman(scatter_dataframe(raw_values_a, raw_values_b, raw_keys))
-    st.caption(
-        f"Exact Spearman on this pair's own overlap (re-ranked from scratch, "
-        f"rather than sliced from each variable's whole-column ranking): "
-        f"r = {exact_r:.3f}, vs the stored approximation: r = {row['r']:.3f}. "
-        "These agree closely when the overlap is close to each variable's "
-        "full extent, and can diverge when it's a small, uneven slice of "
-        "either one."
-    )
-
-st.scatter_chart(scatter, x="x", y="y")
+render_pair_inspector(
+    variable_a,
+    variable_b,
+    target_label=row["label_a"],
+    candidate_label=row["label_b"],
+    config=PairConfig(
+        exclude_aggregates=row_exclude_aggregates,
+        transform=row["transform"],
+        method=row["method"],
+        winsorize=row_winsorize,
+        year_from=row_year_from,
+        year_to=row_year_to,
+        area_codes=row_area_codes,
+        flag_filter=row_flag_filter,
+    ),
+    area_labels=cached_area_labels(tuple(sorted({variable_a[0], variable_b[0]}))),
+    key_prefix=f"{PAGE}_pair",
+    expected_r=float(row["r"]),
+    expected_n=int(row["n"]),
+)

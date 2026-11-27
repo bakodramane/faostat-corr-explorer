@@ -137,3 +137,16 @@ def test_compute_residuals_deterministic_under_seed_when_sampling_pairs():
     second = compute_residuals(x, y, x, y, keys, min_country_points=10_000, seed=42)
 
     pd.testing.assert_frame_equal(first, second)
+
+
+def test_pooled_theil_sen_recovers_line_despite_outlier():
+    from faostat_corr.engine.residuals import pooled_theil_sen
+
+    x = np.arange(20, dtype=float)
+    y = 2.0 * x + 1.0
+    y[5] = 500.0
+    x[3] = np.nan
+    slope, intercept = pooled_theil_sen(x, y)
+    assert slope == pytest.approx(2.0)
+    assert intercept == pytest.approx(1.0)
+    assert np.isnan(pooled_theil_sen([1.0], [2.0])[0])

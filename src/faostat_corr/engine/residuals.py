@@ -56,6 +56,17 @@ def _theil_sen_fit(
     return slope, intercept
 
 
+def pooled_theil_sen(x, y, *, seed: int = DEFAULT_SEED) -> tuple[float, float]:
+    """(slope, intercept) of one pooled Theil-Sen line through every
+    finite (x, y) point - the same fit compute_residuals falls back to for a
+    country with too few points of its own, exposed so the scatter can draw
+    it. (nan, nan) with fewer than two points or no x variation."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    valid = ~(np.isnan(x) | np.isnan(y))
+    return _theil_sen_fit(x[valid], y[valid], rng=np.random.default_rng(seed))
+
+
 def _flag_label(abs_z: float) -> str:
     if abs_z >= 5:
         return "extreme (|z| >= 5)"

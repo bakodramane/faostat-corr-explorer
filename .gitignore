@@ -6,7 +6,9 @@ __pycache__/
 build/
 dist/
 .pytest_cache/
-.streamlit/
+# Ignore local Streamlit settings and secrets, but track the shared theme.
+.streamlit/*
+!.streamlit/config.toml
 
 # Local Claude Code tooling state (preview launch config, run locks) - not
 # part of the application.

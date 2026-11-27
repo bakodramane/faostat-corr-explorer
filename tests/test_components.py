@@ -82,3 +82,82 @@ def test_format_utc_timestamp():
     assert format_utc_timestamp("2026-09-20T00:44:00", now=now) == "2026-09-20 00:44 UTC (9d ago)"
     assert format_utc_timestamp("garbage") == "garbage"
     assert format_utc_timestamp(None) == "unknown"
+
+
+# --- v0.9.0 milestone 2 --------------------------------------------------------
+
+import pandas as pd  # noqa: E402
+
+from faostat_corr.app.components import (  # noqa: E402
+    EXPLORER_PRESETS,
+    column_config_for,
+    domain_freshness_table,
+    freshness_summary,
+    pair_kpis,
+    scope_badge,
+)
+
+
+def test_domain_freshness_table_statuses(monkeypatch):
+    now = datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc)
+    manifest = {
+        "QCL": {"pulled_at": "2026-01-02T10:00:00+00:00", "source": "api", "rows": 100},
+        "TCL": {"pulled_at": "2025-12-30T10:00:00+00:00", "source": "bulk", "rows": 50},
+    }
+    monkeypatch.setattr("faostat_corr.storage.cache.domain_manifest_entry", manifest.get)
+    table = domain_freshness_table(["QCL", "TCL", "RL"], now=now)
+    assert list(table["Status"]) == ["fresh", "stale", "unknown"]
+    assert table.loc[0, "Age (h)"] == 2.0
+    assert table.loc[1, "Source"] == "bulk"
+    assert freshness_summary(table) == "1 stale · 1 unknown"
+    assert freshness_summary(table.iloc[:1]) == "All fresh"
+
+
+def test_column_config_for_formats_and_overrides():
+    config = column_config_for(["r", "year_min", "official_share", "bh_significant", "unknown_col", "method"],
+                               {"method": ("text", "Model", "Backtest model.")})
+    assert "unknown_col" not in config
+    assert config["r"]["type_config"]["format"] == "%.3f"
+    assert config["year_min"]["type_config"]["format"] == "%d"
+    assert config["official_share"]["type_config"]["type"] == "progress"
+    assert config["official_share"]["type_config"]["format"] == "percent"
+    assert config["bh_significant"]["type_config"]["type"] == "checkbox"
+    assert config["method"]["label"] == "Model"
+
+
+def test_explorer_presets_never_show_constant_target_missing():
+    for columns in EXPLORER_PRESETS.values():
+        assert columns[0] == "label"
+        assert "target_missing_n" not in columns
+
+
+def test_scope_badge_names_active_subsetting():
+    assert scope_badge(None, None) == "Area & flag subsetting"
+    assert scope_badge("All areas", "all") == "Area & flag subsetting"
+    assert scope_badge("Custom area-code list", "official_only") == (
+        "Area & flag subsetting (custom areas, flags: official_only)"
+    )
+
+
+def test_pair_kpis_from_plotted_points():
+    rng = np.random.default_rng(1)
+    rows = [(area, year) for area in ("2", "3", "4", "5", "6") for year in range(2000, 2010)]
+    x = rng.normal(size=len(rows))
+    scatter = pd.DataFrame(
+        {
+            "area": [a for a, _ in rows],
+            "year": [y for _, y in rows],
+            "x": x,
+            "y": x + rng.normal(scale=0.3, size=len(rows)),
+            "x_obs_flag": ["A"] * len(rows),
+            "y_obs_flag": ["A"] * 25 + ["E"] * 25,
+        }
+    )
+    kpis = pair_kpis(scatter, np.array([0.8, 0.9, 0.7]), has_flags=True)
+    assert kpis["n"] == 50 and kpis["n_areas"] == 5 and kpis["n_years"] == 10
+    assert (kpis["year_min"], kpis["year_max"]) == (2000, 2009)
+    assert kpis["ci"][0] < kpis["r"] < kpis["ci"][1]
+    assert kpis["official_share"] == 0.5
+    assert kpis["median_r"] == 0.8
+    no_flags = pair_kpis(scatter.drop(columns=["x_obs_flag", "y_obs_flag"]), np.array([]), has_flags=False)
+    assert no_flags["official_share"] is None and no_flags["median_r"] is None

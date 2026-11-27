@@ -2,7 +2,18 @@
 
 All notable changes to this project are recorded here. Versions follow [Semantic Versioning](https://semver.org/); dates are in UTC.
 
-## Unreleased
+## 0.9.0 - 2026-11-27
+
+### Changed - dashboard UI/UX (v0.9.0 milestone 2)
+
+- **Theme and header.** A calm, high-contrast theme in `.streamlit/config.toml` (no FAO branding). Each page has a one-line subtitle and a "How to interpret" popover (transforms, a confidence checklist and a metric glossary) in place of repeated caveat captions.
+- **Explorer layout.** A four-metric scope bar (variables, panel grid, memory, cache freshness) with per-domain freshness details in a popover replaces one banner per domain; stale caches still raise a single warning. The Pair Inspector now sits directly under the ranked table, and "Test as a predictor" follows it, so selecting a row no longer means scrolling past the backtest.
+- **Shared sidebar.** `app/components.py` holds the Scope (year range, then a collapsible "Area & flag subsetting" section) and Correlation settings (core controls, then an "Advanced parameters" section) used by the Explorer and Heatmap, in the same order on both, plus a "Reset to defaults" button.
+- **Formatted tables.** Every table uses `column_config`: readable titles, help tooltips, r to three decimals, plain-integer years and shares as percentage bars. The Explorer offers three column presets (Imputation focus, Statistical diagnostics, All columns), shows `target_missing_n` as a badge instead of a constant column, and keeps every column in exports. The Leaderboard hides its constant transform and method columns, and the relationship column when related pairs are hidden.
+- **Shared Pair Inspector** on all three pages: a KPI strip (r, n, 95% CI, official share, country consistency) and tabs for the scatter with its robust fit, country consistency and time series, and the residual review. The Leaderboard keeps its strict check that the stored r and n are reproduced before anything is plotted. The Heatmap's pairs table now opens the inspector when a row is selected.
+- **Charts.** The scatter has variable-name axes, a legend, dashed zero rules, the pooled Theil-Sen line, rich tooltips (country, raw and transformed values, FAOSTAT flags) and Shift + scroll zoom. The per-country histogram has a fixed [-1, 1] axis, whole-number counts and rules at 0, the pooled r and the median r. The country time series offers an indexed view and a raw-levels view on two axes that shades years where the target is missing but the candidate is present. The heatmap has short, collision-free labels, readable axes, grey self and insufficient-overlap cells, optional in-cell r values and an optional clustered order (pure NumPy average linkage).
+- **Heatmap controls.** The domain picker moved to the sidebar. An item search and a hand-picked variable list sit next to the element filter, and a "Hide pairs related by definition" toggle filters the pairs table.
+- **Leaderboard.** Build times are shown as `2026-09-28 21:44 UTC (3h ago)`.
 
 ### Fixed - correctness and robustness (v0.9.0 milestone 1)
 
