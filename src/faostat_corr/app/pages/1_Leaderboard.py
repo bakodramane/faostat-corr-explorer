@@ -1,18 +1,12 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 
 import pandas as pd
 import streamlit as st
 
-from faostat_corr.app.export import (
-    build_about_sheet,
-    package_version,
-    timestamped_filename,
-    to_csv_bytes,
-    to_excel_bytes,
-)
+from faostat_corr.app.components import config_label, config_summary, render_export_buttons
+from faostat_corr.app.export import build_about_sheet, package_version, with_provenance
 from faostat_corr.app.plotting import exact_spearman, recompute_r_n, scatter_dataframe
 from faostat_corr.app.rebuild import rebuild_pair_series
 from faostat_corr.domains import domain_help, domain_label
@@ -61,7 +55,7 @@ def _list_configs() -> pd.DataFrame:
 
 @st.cache_data(show_spinner="Querying the correlation store...")
 def _query_leaderboard(
-    domain_a, domain_b, config_hash, min_overlap, sort_by, limit, hide_mechanical
+    domain_a, domain_b, config_hash, min_overlap, sort_by, limit, hide_mechanical, deduplicate=True
 ):
     conn = _store()
     return leaderboard(
@@ -73,45 +67,40 @@ def _query_leaderboard(
         sort_by=sort_by,
         limit=limit,
         hide_mechanical=hide_mechanical,
+        deduplicate=deduplicate,
     )
 
 
-@st.cache_data(show_spinner="Loading variable labels...")
-def _label_lookup(domain_code: str) -> dict[str, str]:
-    try:
-        raw = load_raw_multi([domain_code])
-    except FileNotFoundError:
-        return {}
-    registry = build_variable_registry(raw)
-    return {
-        f"{element}:{item}": label
-        for element, item, label in zip(
-            registry["element_code"], registry["item_code"], registry["label"]
-        )
-    }
+_DETAIL_COLUMNS = ["element_code", "item_code", "element", "item", "unit", "label"]
 
 
 @st.cache_data(show_spinner="Loading variable details...")
-def _variable_details_lookup(domain_code: str) -> pd.DataFrame:
+def _domain_variable_registry(domain_code: str) -> pd.DataFrame:
     """element/item codes, labels and unit for every variable in
     `domain_code`, indexed by the same "{element_code}:{item_code}" string
-    board's var_a/var_b columns use - so an export can attach each side's
-    codes and unit next to its display label (review item B6) without a
-    second full registry build at export time. Returns an empty frame with
-    the same columns if the domain's cache is missing, matching
-    _label_lookup's empty-dict fallback."""
-    columns = ["element_code", "item_code", "element", "item", "unit"]
+    board's var_a/var_b columns use - so the display labels and an export's
+    per-side codes and unit (review item B6) come from one parquet read and
+    one registry build per domain. Empty (same columns) if the domain's
+    cache is missing."""
     try:
         raw = load_raw_multi([domain_code])
     except FileNotFoundError:
-        return pd.DataFrame(columns=columns)
+        return pd.DataFrame(columns=_DETAIL_COLUMNS)
     registry = build_variable_registry(raw)
-    details = registry[columns].copy()
+    details = registry[_DETAIL_COLUMNS].copy()
     details.index = [
         f"{element}:{item}"
         for element, item in zip(registry["element_code"], registry["item_code"])
     ]
     return details
+
+
+def _label_lookup(domain_code: str) -> dict[str, str]:
+    return _domain_variable_registry(domain_code)["label"].to_dict()
+
+
+def _variable_details_lookup(domain_code: str) -> pd.DataFrame:
+    return _domain_variable_registry(domain_code).drop(columns="label")
 
 
 def _merge_variable_details(
@@ -191,17 +180,7 @@ if configs.empty:
 
 
 def _config_label(row: pd.Series) -> str:
-    aggregates = "aggregates excluded" if row["exclude_aggregates"] else "aggregates included"
-    # winsorize predates provenance tracking on some stores (pre-v0.2.0
-    # builds), so it may be NaN here - shown as "nan" rather than hidden,
-    # since that itself signals the row can't be replayed exactly (see the
-    # scatter's own NaN guard below).
-    winsorize = row.get("winsorize")
-    return (
-        f"{row['transform']} / {row['method']} / {aggregates} / "
-        f"cov>={row['min_variable_coverage']:g} / winsorize={winsorize:g}  "
-        f"({row['config_hash'][:8]}, {int(row['rows']):,} rows)"
-    )
+    return f"{config_label(row)}, {int(row['rows']):,} rows"
 
 
 def _staleness_warning(active_config: pd.Series) -> str | None:
@@ -273,6 +252,13 @@ hide_mechanical = st.sidebar.checkbox(
     "the default `--mechanical exclude` build never stores these pairs in "
     "the first place.",
 )
+deduplicate = st.sidebar.checkbox(
+    "Hide mirrored duplicate pairs (A–B / B–A)",
+    value=True,
+    help="Each variable's top-K correlates are stored separately, so a pair "
+    "that is in both variables' top-K is stored twice, once from each side. "
+    "Ticked, each pair is listed once and the row limit counts distinct pairs.",
+)
 
 
 def _none_if_any(value: str) -> str | None:
@@ -287,10 +273,15 @@ board = _query_leaderboard(
     sort_by,
     int(limit),
     hide_mechanical,
+    deduplicate,
 ).copy()
 
 if board.empty:
-    st.info("No correlations match this filter. Relax min_overlap or the domain/transform/method filters.")
+    st.info(
+        "No correlations match these filters. Lower the minimum shared observations, widen the "
+        "source/target domain filters, untick 'Hide pairs related by definition', or pick "
+        "another configuration."
+    )
     st.stop()
 
 board["label_a"] = [
@@ -313,6 +304,8 @@ st.caption(
     "every row below belongs to this single build, so no pair appears twice under "
     "different settings."
 )
+with st.expander("Configuration details"):
+    st.table(pd.Series(config_summary(active_config), name="Value").rename_axis("Setting"))
 built_at = active_config.get("built_at")
 if not pd.isna(built_at):
     st.caption(f"Built **{built_at}**.")
@@ -350,9 +343,7 @@ code_columns = [
 export_columns = display_columns + code_columns + [
     "exclude_aggregates", "min_variable_coverage", "winsorize", "config_hash",
 ]
-export_df = board[export_columns].copy()
-export_df["generated_at"] = datetime.now(timezone.utc).isoformat()
-export_df["package_version"] = export_package_version
+export_df = with_provenance(board[export_columns], export_package_version)
 
 built_package_version = active_config.get("package_version")
 data_vintage_raw = active_config.get("data_vintage")
@@ -398,6 +389,7 @@ config = {
     "min_overlap filter": int(min_overlap),
     "sort_by": sort_by,
     "hide_mechanical filter": hide_mechanical,
+    "hide mirrored duplicate pairs": deduplicate,
     "rows in this export": len(export_df),
 }
 column_notes = {
@@ -409,19 +401,7 @@ column_notes = {
 }
 about = build_about_sheet(config, column_notes)
 
-csv_col, xlsx_col = st.columns(2)
-csv_col.download_button(
-    "Download CSV",
-    data=to_csv_bytes(export_df),
-    file_name=timestamped_filename("leaderboard", "csv"),
-    mime="text/csv",
-)
-xlsx_col.download_button(
-    "Download Excel",
-    data=to_excel_bytes(export_df, about=about),
-    file_name=timestamped_filename("leaderboard", "xlsx"),
-    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-)
+render_export_buttons(export_df, about=about, prefix="leaderboard")
 
 event = st.dataframe(
     board[display_columns],

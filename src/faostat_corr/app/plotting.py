@@ -24,20 +24,24 @@ HEATMAP_COLOR_SCHEME = "redblue"
 
 
 def scatter_dataframe(
-    values_a: np.ndarray, values_b: np.ndarray, observation_keys: list[tuple[str, int]]
+    values_a: np.ndarray,
+    values_b: np.ndarray,
+    observation_keys: list[tuple[str, int]],
+    area_labels: dict[str, str] | None = None,
 ) -> pd.DataFrame:
     """Tidy (area, year, x, y) frame for a scatter of two aligned wide-matrix
     columns, dropping rows where either is missing. Shared by the
     correlate-against-one explorer and the leaderboard's pair view so both
-    plot a selected pair the same way."""
-    df = pd.DataFrame(
-        {
-            "area": [k[0] for k in observation_keys],
-            "year": [k[1] for k in observation_keys],
-            "x": values_a,
-            "y": values_b,
-        }
-    )
+    plot a selected pair the same way.
+
+    With `area_labels` (area code -> name), an `area_name` column follows
+    `area`, falling back to the code for an unmapped area."""
+    areas = [k[0] for k in observation_keys]
+    columns = {"area": areas}
+    if area_labels is not None:
+        columns["area_name"] = [area_labels.get(a, a) for a in areas]
+    columns.update({"year": [k[1] for k in observation_keys], "x": values_a, "y": values_b})
+    df = pd.DataFrame(columns)
     return df.dropna(subset=["x", "y"])
 
 
@@ -134,10 +138,11 @@ def residual_highlighted_scatter(scatter: pd.DataFrame, flagged: pd.DataFrame) -
     e.g. the pair has too few points to fit against); the base layer is
     drawn regardless, matching plain `st.scatter_chart`'s look when there is
     nothing to add."""
+    tooltip = [c for c in ("area_name", "area", "year", "x", "y") if c in scatter.columns]
     base = (
         alt.Chart(scatter)
         .mark_circle(size=40, opacity=0.5, color="steelblue")
-        .encode(x=alt.X("x:Q"), y=alt.Y("y:Q"), tooltip=["area", "year", "x", "y"])
+        .encode(x=alt.X("x:Q"), y=alt.Y("y:Q"), tooltip=tooltip)
     )
     if flagged.empty:
         return base
@@ -151,7 +156,7 @@ def residual_highlighted_scatter(scatter: pd.DataFrame, flagged: pd.DataFrame) -
     highlight = (
         alt.Chart(highlight_df)
         .mark_circle(size=120, color="crimson")
-        .encode(x=alt.X("x:Q"), y=alt.Y("y:Q"), tooltip=["area", "year", "x", "y"])
+        .encode(x=alt.X("x:Q"), y=alt.Y("y:Q"), tooltip=tooltip)
     )
     return base + highlight
 

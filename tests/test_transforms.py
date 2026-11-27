@@ -406,3 +406,19 @@ def test_lag_matrix_never_crosses_areas():
 
     assert lagged[keys.index(("A", 2001)), 0] == 1.0  # from A/2000, not B's 100
     assert lagged[keys.index(("B", 2001)), 0] == 100.0  # from B/2000, not A's 2
+
+
+def test_lag_candidates_keeps_target_unlagged_and_dtype():
+    from faostat_corr.transform.transforms import lag_candidates
+
+    keys = [("A", 2000), ("A", 2001), ("A", 2002), ("B", 2000), ("B", 2001)]
+    matrix = np.arange(10, dtype=np.float64).reshape(5, 2) + 0.123456789
+    lagged = lag_candidates(matrix, keys, lag=1, target_index=0)
+    assert lagged.dtype == np.float64
+    np.testing.assert_array_equal(lagged[:, 0], matrix[:, 0])
+    assert np.isnan(lagged[0, 1]) and np.isnan(lagged[3, 1])
+    assert lagged[1, 1] == matrix[0, 1]
+    assert lagged[4, 1] == matrix[3, 1]
+    assert lag_candidates(matrix, keys, lag=0, target_index=0) is matrix
+    with pytest.raises(ValueError):
+        lag_candidates(matrix, keys, lag=-1, target_index=0)

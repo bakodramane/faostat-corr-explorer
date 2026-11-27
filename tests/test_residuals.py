@@ -107,7 +107,7 @@ def test_compute_residuals_empty_on_too_few_points():
     assert result.empty
     assert list(result.columns) == [
         "area", "year", "x", "y", "x_raw", "y_raw", "fitted", "residual",
-        "standardized_residual", "flag",
+        "standardized_residual", "flag", "severity",
     ]
 
 

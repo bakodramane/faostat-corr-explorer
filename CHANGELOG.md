@@ -4,6 +4,23 @@ All notable changes to this project are recorded here. Versions follow [Semantic
 
 ## Unreleased
 
+### Fixed - correctness and robustness (v0.9.0 milestone 1)
+
+- **Per-country spread now follows the candidate lag.** With a lag above 0, `median_r`, `iqr_r`, `same_sign_share` and `n_countries` in the Explorer table were computed on the unlagged matrix but compared with a lagged pooled r. They now use the same lagged alignment.
+- **Candidate lag applies end to end.** Gap coverage, official share, the backtest and the detail panel (scatter, exact Spearman, residuals, per-country histogram and time series) now use the lag too. A lag-1 candidate present at year t - 1 counts as covering a target gap at t. New `lag` arguments: `rebuild_pair_series(..., lag=0)` and `run_backtest(..., lag=0)`. New helper: `transform.transforms.lag_candidates`.
+- **Clear errors instead of tracebacks.** Choosing an observation flag filter other than `all` on a cache built before flag tracking now shows the `faostat-corr build --domain ...` remediation on the Explorer and Heatmap pages. Both pages also reject `Year from` > `Year to`, and the Explorer separates an empty scope from an over-narrow target search.
+- **`Target is missing N cells`** is read from the target's own gap coverage, so it is right even when no candidate clears `min_overlap`.
+
+### Changed - review workflow and performance
+
+- **Leaderboard lists each pair once.** Top-K rows are stored per source variable, so a pair in both variables' top-K appeared twice, as (A, B) and (B, A). `leaderboard(..., deduplicate=True)` (the new default) collapses them in SQL before the row limit. A sidebar checkbox switches this off; filters that fix the direction (source QCL, target TCL) are unaffected.
+- **Compact configuration labels** on the Leaderboard (for example `logdiff · pearson · QCL,TCL · 2010–2023 · official_only (6d94a954)`), with the full breakdown in a "Configuration details" expander.
+- **Country names in the detail panel.** The scatter tooltip, residual table, data-review CSV and country picker show names, not bare FAOSTAT area codes. `Scope` gains `area_labels`; `app.rebuild.load_area_labels` reads only the area columns of the cached parquet files.
+- **FAOSTAT observation flags in the residual review.** `compute_residuals` accepts optional `x_obs_flags`, `y_obs_flags` and `area_labels`, and adds a `severity` column (the existing `flag` column is kept for compatibility). The review table and CSV show both variables' flags.
+- **Backtest baselines shown once.** The target-only baselines no longer repeat for every candidate, and a `beats_best_baseline_pp` column shows each model's MdAPE margin over the best baseline (`engine.backtest.combine_backtests`).
+- **Faster reruns.** CSV and Excel files are built only when a download button is clicked, not on every rerun. The Explorer caches each pair's detail computations. The Heatmap reads its domain parquet once, through the same cached `build_scope` as the Explorer, and the Leaderboard reads each domain's registry once.
+- **Requires `streamlit>=1.52`** (previously `>=1.35`). This is the first release whose `st.download_button` accepts a callable for `data`.
+
 ### Added - domain descriptions
 
 - **Domain drop-downs show a short name beside each code**, e.g. `QCL – Crops and livestock products`, on the explorer (scope and target filter), Leaderboard (source and target) and Heatmap pages. Each drop-down's tooltip gives the longer description and thematic group (Production, Trade, Food balances and so on) for the domains it offers. The catalogue lives in `faostat_corr.domains` and covers about 70 current and archived FAOSTAT domains; a code it doesn't list is shown on its own, as before. Selected values are still plain codes, so saved configurations and exports are unchanged.

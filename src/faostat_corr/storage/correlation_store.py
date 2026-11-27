@@ -374,6 +374,7 @@ def leaderboard(
     sort_by: str = "abs_r",
     limit: int = 100,
     hide_mechanical: bool = False,
+    deduplicate: bool = True,
 ) -> pd.DataFrame:
     """Global leaderboard of stored correlate pairs, filtered by domain,
     transform, method, exclude_aggregates/config_hash, and min_overlap,
@@ -386,7 +387,16 @@ def leaderboard(
     coarser axis, for callers filtering only on that.
 
     hide_mechanical (review item A4) drops any row whose relationship is not
-    "none" - see correlates_of's docstring for the same option."""
+    "none" - see correlates_of's docstring for the same option.
+
+    deduplicate (default True, v0.9.0) keeps one row per unordered pair
+    within a configuration. Top-K blocks are written per source variable, so
+    when A is in B's top-K and B is in A's, the store holds both (A, B) and
+    (B, A) with the same r and n. The collapse runs after the WHERE filters
+    and before ORDER BY/LIMIT, so `limit` counts distinct pairs, and a
+    filter that already fixes the direction (domain_a="QCL",
+    domain_b="TCL") is unaffected. The row kept is the one whose
+    (domain_a, var_a) sorts first. Pass False for the raw directed rows."""
     clauses = ["n >= ?"]
     params: list = [min_overlap]
     for column, value in (
@@ -403,8 +413,17 @@ def leaderboard(
     if hide_mechanical:
         clauses.append("relationship = 'none'")
 
+    qualify = ""
+    if deduplicate:
+        side_a = "(domain_a || '|' || var_a)"
+        side_b = "(domain_b || '|' || var_b)"
+        qualify = (
+            f" QUALIFY ROW_NUMBER() OVER (PARTITION BY config_hash, "
+            f"LEAST({side_a}, {side_b}), GREATEST({side_a}, {side_b}) "
+            f"ORDER BY domain_a, var_a) = 1"
+        )
     sql = (
-        f"SELECT * FROM {TABLE_NAME} WHERE {' AND '.join(clauses)} "
+        f"SELECT * FROM {TABLE_NAME} WHERE {' AND '.join(clauses)}{qualify} "
         f"ORDER BY {_SORT_EXPRESSIONS[sort_by]} DESC LIMIT ?"
     )
     params.append(limit)

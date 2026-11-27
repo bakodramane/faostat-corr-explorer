@@ -1,13 +1,26 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 import pandas as pd
 
-from faostat_corr.storage.cache import load_area_registry_multi, load_raw
+from faostat_corr.storage.cache import (
+    area_registry_path,
+    load_area_registry,
+    load_area_registry_multi,
+    load_raw,
+    raw_path,
+)
 from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER
-from faostat_corr.transform.scope import build_scope, filter_domain_rows
+from faostat_corr.transform.scope import area_labels_from_raw, build_scope, filter_domain_rows
 from faostat_corr.transform.standardize import standardize_columns
-from faostat_corr.transform.transforms import apply_transform, rank_transform, winsorize_columns
+from faostat_corr.transform.transforms import (
+    apply_transform,
+    lag_candidates,
+    rank_transform,
+    winsorize_columns,
+)
 from faostat_corr.transform.wide import ObservationKey, VariableId, build_wide_matrix
 
 
@@ -154,6 +167,7 @@ def rebuild_pair_series(
     year_to: int | None = None,
     area_codes: list[str] | None = None,
     flag_filter: str = DEFAULT_FLAG_FILTER,
+    lag: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, list[ObservationKey]]:
     """Rebuild just the two selected variables' transformed series - not the
     whole domain's wide matrix - to plot a leaderboard pair's scatter.
@@ -195,10 +209,43 @@ def rebuild_pair_series(
     exactly. flag_filter (review item A1) is the same kind of cell-level
     narrowing, so it must be reapplied here too.
 
+    `lag` (default 0, v0.9.0) shifts `variable_b` - the candidate - so row
+    (area, year) holds its transformed value at (area, year - lag), applied
+    after transform/winsorize/rank exactly as the Explorer lags its whole
+    standardised matrix before ranking. `lag=0` is a no-op.
+
     Raises ValueError (via list.index) if either variable is absent after
     aggregate exclusion - e.g. a variable that only ever appears in
     aggregate areas - which the leaderboard page already handles.
     """
+    raw = _load_pair_raw(
+        variable_a, variable_b, exclude_aggregates=exclude_aggregates,
+        year_from=year_from, year_to=year_to, area_codes=area_codes, flag_filter=flag_filter,
+    )
+    wide = build_wide_matrix(raw)
+    transformed = transform_values(
+        wide.values, wide.observation_keys, transform=transform, method=method, winsorize=winsorize
+    )
+
+    index_a = wide.variables.index(variable_a)
+    index_b = wide.variables.index(variable_b)
+    if lag:
+        transformed = lag_candidates(transformed, wide.observation_keys, lag, target_index=index_a)
+    return transformed[:, index_a], transformed[:, index_b], wide.observation_keys
+
+
+def _load_pair_raw(
+    variable_a: VariableId,
+    variable_b: VariableId,
+    *,
+    exclude_aggregates: bool,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: list[str] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
+) -> pd.DataFrame:
+    """The two variables' raw long-format rows under the given row filters -
+    the shared first step of rebuild_pair_series and rebuild_pair_flags."""
     domains = sorted({variable_a[0], variable_b[0]})
     area_registry = load_area_registry_multi(domains) if exclude_aggregates else None
     frames = []
@@ -218,12 +265,64 @@ def rebuild_pair_series(
                 flag_filter=flag_filter,
             )
         )
-    raw = pd.concat(frames, ignore_index=True)
-    wide = build_wide_matrix(raw)
-    transformed = transform_values(
-        wide.values, wide.observation_keys, transform=transform, method=method, winsorize=winsorize
-    )
+    return pd.concat(frames, ignore_index=True)
 
-    index_a = wide.variables.index(variable_a)
-    index_b = wide.variables.index(variable_b)
-    return transformed[:, index_a], transformed[:, index_b], wide.observation_keys
+
+def rebuild_pair_flags(
+    variable_a: VariableId,
+    variable_b: VariableId,
+    *,
+    exclude_aggregates: bool,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: list[str] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
+) -> dict[VariableId, dict[ObservationKey, str]]:
+    """Each variable's FAOSTAT observation flag per (area code, year), under
+    the same row filters rebuild_pair_series applies - for the residual
+    review table and its CSV export (v0.9.0). A variable maps to an empty
+    dict when the cache has no "Flag" column (it predates flag tracking)."""
+    raw = _load_pair_raw(
+        variable_a, variable_b, exclude_aggregates=exclude_aggregates,
+        year_from=year_from, year_to=year_to, area_codes=area_codes, flag_filter=flag_filter,
+    )
+    result: dict[VariableId, dict[ObservationKey, str]] = {variable_a: {}, variable_b: {}}
+    if "Flag" not in raw.columns or raw.empty:
+        return result
+    for variable in (variable_a, variable_b):
+        domain_code, element_code, item_code = variable
+        rows = raw.loc[
+            (raw["Domain Code"] == domain_code)
+            & (raw["Element Code"] == element_code)
+            & (raw["Item Code"] == item_code)
+        ]
+        result[variable] = {
+            (str(area), int(year)): "" if pd.isna(flag) else str(flag)
+            for area, year, flag in zip(rows["Area Code"], rows["Year"], rows["Flag"])
+        }
+    return result
+
+
+def load_area_labels(domains: Sequence[str]) -> dict[str, str]:
+    """Area code -> area name for the given cached domains, reading only the
+    "Area Code" and "Area" columns of each raw parquet file. Falls back to a
+    domain's area registry (area_code/area) when its raw file lacks an
+    "Area" column. Domains with neither file are skipped."""
+    labels: dict[str, str] = {}
+    for domain_code in sorted(set(domains)):
+        path = raw_path(domain_code)
+        if path.exists():
+            try:
+                raw = pd.read_parquet(path, columns=["Area Code", "Area"])
+            except (KeyError, ValueError):
+                raw = None
+            if raw is not None:
+                labels.update(area_labels_from_raw(raw))
+                continue
+        if area_registry_path(domain_code).exists():
+            registry = load_area_registry(domain_code)
+            if {"area_code", "area"}.issubset(registry.columns):
+                labels.update(
+                    dict(zip(registry["area_code"].astype(str), registry["area"].astype(str)))
+                )
+    return labels

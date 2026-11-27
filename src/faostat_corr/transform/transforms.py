@@ -115,6 +115,35 @@ def lag_matrix(matrix: np.ndarray, observation_keys: list[tuple[str, int]], lag:
     return _previous_year_values(matrix, observation_keys, lag=lag)
 
 
+def lag_candidates(
+    matrix: np.ndarray,
+    observation_keys: list[tuple[str, int]],
+    lag: int,
+    target_index: int,
+) -> np.ndarray:
+    """Every column except `target_index` shifted by `lag` years, with the
+    target column left unlagged - the candidate-side lag the Explorer applies
+    to its ranking, raw-presence gap coverage, official share, and backtest.
+
+    Unlike `lag_matrix`, this keeps `matrix`'s own floating dtype (raw
+    levels stay float64, so a backtest on lagged raw values loses no
+    precision). `lag=0` returns `matrix` unchanged (not copied)."""
+    if lag == 0:
+        return matrix
+    if lag < 0:
+        raise ValueError(f"lag must be >= 0; got {lag!r}.")
+    dtype = matrix.dtype if np.issubdtype(matrix.dtype, np.floating) else np.float64
+    row_of_key = {key: i for i, key in enumerate(observation_keys)}
+    prev_positions = np.array(
+        [row_of_key.get((area, year - lag), -1) for area, year in observation_keys], dtype=np.int64
+    )
+    valid = prev_positions >= 0
+    lagged = np.full(matrix.shape, np.nan, dtype=dtype)
+    lagged[valid] = matrix[prev_positions[valid]]
+    lagged[:, target_index] = matrix[:, target_index]
+    return lagged
+
+
 def _year_over_year(
     matrix: np.ndarray, observation_keys: list[tuple[str, int]], mode: str
 ) -> np.ndarray:

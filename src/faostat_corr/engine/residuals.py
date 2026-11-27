@@ -19,7 +19,7 @@ _MAD_TO_STD = 1.4826
 
 _RESULT_COLUMNS = [
     "area", "year", "x", "y", "x_raw", "y_raw", "fitted", "residual",
-    "standardized_residual", "flag",
+    "standardized_residual", "flag", "severity",
 ]
 
 
@@ -74,6 +74,9 @@ def compute_residuals(
     min_country_points: int = MIN_COUNTRY_POINTS_FOR_OWN_FIT,
     top_n: int = TOP_N_RESIDUALS,
     seed: int = DEFAULT_SEED,
+    x_obs_flags=None,
+    y_obs_flags=None,
+    area_labels: dict[str, str] | None = None,
 ) -> pd.DataFrame:
     """The `top_n` country-years with the largest absolute standardised
     residual from a robust fit of `y` on `x` (review item B5): a per-country
@@ -99,7 +102,19 @@ def compute_residuals(
 
     `flag` is a convenience label ("extreme (|z| >= 5)", "high (|z| >= 3)",
     "notable" otherwise) - a heuristic, not a statistical test - so an
-    export reads sensibly without the app open alongside it.
+    export reads sensibly without the app open alongside it. `severity`
+    carries the same label under a name that can't be confused with a
+    FAOSTAT observation flag; `flag` is kept for existing callers.
+
+    Optional, all default None (v0.9.0):
+    - `x_obs_flags` / `y_obs_flags`: the FAOSTAT observation flag of each
+      row's raw cell (row-aligned like `x`), added as `x_obs_flag` /
+      `y_obs_flag` so a reviewer can see whether an outlier is an official
+      figure or an FAO estimate. A missing flag (NaN/None, e.g. a cache that
+      predates flag tracking) becomes "".
+    - `area_labels`: area code -> country name, added as `area_name`
+      (falling back to the code when a code is unmapped).
+    Each extra column appears only when its argument is passed.
 
     Standardisation falls back to the standard deviation when the MAD
     itself is 0 but real spread still exists (a near-perfect fit with a
@@ -117,12 +132,25 @@ def compute_residuals(
     x_raw = np.asarray(x_raw, dtype=float)
     y_raw = np.asarray(y_raw, dtype=float)
 
+    extras: dict[str, np.ndarray] = {}
+    for name, flags in (("x_obs_flag", x_obs_flags), ("y_obs_flag", y_obs_flags)):
+        if flags is not None:
+            extras[name] = np.asarray(
+                ["" if f is None or (isinstance(f, float) and np.isnan(f)) else str(f) for f in flags],
+                dtype=object,
+            )
+    columns = list(_RESULT_COLUMNS)
+    if area_labels is not None:
+        columns.insert(1, "area_name")
+    columns.extend(extras)
+
     valid = ~(np.isnan(x) | np.isnan(y))
+    extras = {name: values[valid] for name, values in extras.items()}
     areas, years = areas[valid], years[valid]
     x, y, x_raw, y_raw = x[valid], y[valid], x_raw[valid], y_raw[valid]
     n = len(x)
     if n < 2:
-        return pd.DataFrame(columns=_RESULT_COLUMNS)
+        return pd.DataFrame(columns=columns)
 
     rng = np.random.default_rng(seed)
     pooled_slope, pooled_intercept = _theil_sen_fit(x, y, rng=rng)
@@ -139,7 +167,7 @@ def compute_residuals(
     residual = y - fitted
     finite_residual = residual[~np.isnan(residual)]
     if len(finite_residual) < 2:
-        return pd.DataFrame(columns=_RESULT_COLUMNS)
+        return pd.DataFrame(columns=columns)
     mad = float(np.median(np.abs(finite_residual - np.median(finite_residual))))
     if mad == 0:
         # A majority-zero MAD is not necessarily degenerate: a near-perfect
@@ -151,7 +179,7 @@ def compute_residuals(
         # residual identical, std == 0 too) returns empty.
         std = float(np.std(finite_residual))
         if std == 0:
-            return pd.DataFrame(columns=_RESULT_COLUMNS)
+            return pd.DataFrame(columns=columns)
         scale = std
     else:
         scale = mad * _MAD_TO_STD
@@ -168,9 +196,14 @@ def compute_residuals(
             "fitted": fitted,
             "residual": residual,
             "standardized_residual": standardized,
+            **extras,
         }
     )
+    if area_labels is not None:
+        result.insert(1, "area_name", [area_labels.get(a, a) for a in areas])
     result = result.dropna(subset=["standardized_residual"])
     result["flag"] = result["standardized_residual"].abs().map(_flag_label)
+    result["severity"] = result["flag"]
+    result = result[columns]
     result = result.reindex(result["standardized_residual"].abs().sort_values(ascending=False).index)
     return result.head(top_n).reset_index(drop=True)

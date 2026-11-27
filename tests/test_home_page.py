@@ -469,7 +469,14 @@ def test_home_page_backtest_section_renders_results_for_selected_candidate(monke
     assert set(backtest_df["method"]) == {
         "ratio", "log_linear", "carry_forward", "linear_interpolation",
     }
-    assert backtest_df["candidate"].str.contains("Maize").all()
+    # Target-only baselines appear once, labelled as such; the candidate's
+    # own rows are the two fitted models.
+    baseline_rows = backtest_df[backtest_df["candidate"] == "Baseline (target only)"]
+    model_rows = backtest_df[backtest_df["candidate"] != "Baseline (target only)"]
+    assert set(baseline_rows["method"]) == {"carry_forward", "linear_interpolation"}
+    assert set(model_rows["method"]) == {"ratio", "log_linear"}
+    assert model_rows["candidate"].str.contains("Maize").all()
+    assert "beats_best_baseline_pp" in backtest_df.columns
 
     # Switching to the last-years scheme swaps the scheme-specific baseline.
     scheme_radio = next(r for r in at.radio if r.label == "Holdout scheme")
@@ -528,3 +535,98 @@ def test_home_page_hide_mechanical_checkbox_hides_identity_pair(monkeypatch, tmp
     wheat_production_rows = ranked_shown[ranked_shown["label"].str.contains("Production - Wheat")]
     assert len(wheat_production_rows) == 1
     assert wheat_production_rows.iloc[0]["relationship"] == "identity"
+
+
+# --- v0.9.0 correctness fixes -------------------------------------------------
+
+
+def test_home_page_rejects_inverted_year_range(monkeypatch, tmp_path):
+    _seed_qcl_only(monkeypatch, tmp_path)
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    year_inputs = {ni.label: ni for ni in at.sidebar.number_input}
+    year_inputs["Year from"].set_value(2012)
+    year_inputs["Year to"].set_value(2005).run(timeout=30)
+    assert not at.exception
+    assert any("Year from must be less than or equal to Year to" in w.value for w in at.warning)
+    assert len(at.dataframe) == 0
+
+
+def test_home_page_flag_filter_on_legacy_cache_shows_error_not_traceback(monkeypatch, tmp_path):
+    """_qcl_raw has no Flag column, like a cache built before flag tracking."""
+    _seed_qcl_only(monkeypatch, tmp_path)
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    flag_select = next(sb for sb in at.sidebar.selectbox if sb.label == "Observation flag filter")
+    flag_select.select("official_only").run(timeout=30)
+    assert not at.exception
+    message = " ".join(e.value for e in at.error)
+    assert "faostat-corr build --domain QCL" in message
+
+
+def test_home_page_target_missing_n_reported_when_ranked_is_empty(monkeypatch, tmp_path):
+    _seed_qcl_with_gap(monkeypatch, tmp_path)
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    overlap = next(ni for ni in at.sidebar.number_input if "min_overlap" in ni.label)
+    overlap.set_value(100000).run(timeout=30)
+    _select_target_containing(at, "Production - Wheat")
+    assert not at.exception
+    assert len(at.dataframe[0].value) == 0
+    assert "Target is missing 6 " in " ".join(c.value for c in at.caption)
+
+
+def test_home_page_country_spread_follows_candidate_lag(monkeypatch, tmp_path):
+    """Regression: median_r / same_sign_share used the unlagged matrix while
+    the pooled r they are compared with was lagged."""
+    _seed_qcl_only(monkeypatch, tmp_path)
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    _select_target_containing(at, "Production - Wheat")
+    unlagged = at.dataframe[0].value
+    lag_select = next(sb for sb in at.sidebar.selectbox if sb.label == "Candidate lag (years)")
+    lag_select.select(2).run(timeout=30)
+    assert not at.exception
+    lagged = at.dataframe[0].value
+
+    def maize(frame, column):
+        return frame.loc[frame["label"].str.contains("Maize"), column].iloc[0]
+
+    assert maize(lagged, "median_r") != pytest.approx(maize(unlagged, "median_r"))
+
+
+def _select_ranked_row(at, row: int = 0):
+    """AppTest can't click a dataframe row, but the ranked table is keyed,
+    so its selection state can be set directly before the next run."""
+    at.session_state["ranked_correlates"] = {"selection": {"rows": [row], "columns": [], "cells": []}}
+
+
+@pytest.mark.parametrize("lag", [0, 2])
+def test_home_page_detail_panel_shows_country_names_flags_and_lagged_r(monkeypatch, tmp_path, lag):
+    _seed_qcl_only(monkeypatch, tmp_path)
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    _select_target_containing(at, "Production - Wheat")
+    if lag:
+        lag_select = next(sb for sb in at.sidebar.selectbox if sb.label == "Candidate lag (years)")
+        lag_select.select(lag).run(timeout=30)
+    ranked_r = at.dataframe[0].value.iloc[0]["r"]
+
+    _select_ranked_row(at, 0)
+    at.run(timeout=30)
+    assert not at.exception
+
+    country = next(sb for sb in at.selectbox if sb.label.startswith("Country"))
+    assert country.options[0] == "Country2 (2)"
+    assert all("(" in option for option in country.options)
+
+    review = next(df.value for df in at.dataframe if "standardized_residual" in df.value.columns)
+    assert list(review.columns[:2]) == ["area_name", "area"]
+    assert {"severity", "x_obs_flag", "y_obs_flag"}.issubset(review.columns)
+    assert review["area_name"].str.startswith("Country").all()
+
+    detail_caption = next(c.value for c in at.caption if c.value.startswith("transform = **"))
+    detail_r = float(detail_caption.split(" - r = ")[1].split(",")[0])
+    assert detail_r == pytest.approx(ranked_r, abs=1e-3)
+    if lag:
+        assert f"candidate lagged by **{lag} year(s)**" in detail_caption

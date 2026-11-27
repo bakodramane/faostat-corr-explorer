@@ -1,43 +1,33 @@
 from __future__ import annotations
 
 import io
-from datetime import datetime, timezone
 
-import pandas as pd
 import streamlit as st
 
-from faostat_corr.app.export import (
-    build_about_sheet,
-    package_version,
-    timestamped_filename,
-    to_csv_bytes,
-    to_excel_bytes,
-)
+from faostat_corr.app.components import render_export_buttons
+from faostat_corr.app.export import build_about_sheet, package_version, with_provenance
 from faostat_corr.app.plotting import (
     DEFAULT_HEATMAP_VARIABLE_CAP,
     cap_variables_for_heatmap,
     heatmap_chart,
     heatmap_dataframe,
 )
-from faostat_corr.app.rebuild import rebuild_transformed_matrix
+from faostat_corr.app.rebuild import transform_values
 from faostat_corr.domains import domain_help, domain_label
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP, masked_pearson
 from faostat_corr.storage.cache import (
     DEFAULT_DOMAIN,
     domain_manifest_entry,
     list_cached_domains,
-    load_raw_multi,
 )
-from faostat_corr.storage.registry import build_variable_registry
 from faostat_corr.transform.filters import (
     DEFAULT_MIN_VARIABLE_COVERAGE,
     area_codes_for_group,
-    filter_by_area_codes,
-    filter_by_year_range,
     list_area_groups,
     read_area_codes_csv,
 )
-from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER, FLAG_FILTERS, filter_by_flag
+from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER, FLAG_FILTERS
+from faostat_corr.transform.scope import Scope, build_scope
 from faostat_corr.transform.standardize import standardize_columns
 from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORMS
 
@@ -56,25 +46,34 @@ st.caption(
 )
 
 
-@st.cache_data(show_spinner="Loading the variable registry...")
-def _registry(
+# st.cache_resource, not st.cache_data (v0.9.0): a domain's matrix can be
+# large, and cache_data deep-copies its return value on every cache hit.
+# One entry holds the filtered raw-levels matrix and its variable registry,
+# so the domain parquet is read once per scope - the same
+# transform.scope.build_scope path Home.py uses.
+@st.cache_resource(show_spinner="Loading and filtering the domain...")
+def _scope(
     domain_code: str,
+    exclude_aggregates: bool,
+    min_variable_coverage: float,
     year_from: int | None = None,
     year_to: int | None = None,
     area_codes: tuple[str, ...] | None = None,
     flag_filter: str = DEFAULT_FLAG_FILTER,
-) -> pd.DataFrame:
-    try:
-        raw = load_raw_multi([domain_code])
-    except FileNotFoundError:
-        return pd.DataFrame()
-    raw = filter_by_area_codes(raw, area_codes)
-    raw = filter_by_year_range(raw, year_from, year_to)
-    raw = filter_by_flag(raw, flag_filter)
-    return build_variable_registry(raw)
+) -> Scope:
+    return build_scope(
+        [domain_code],
+        exclude_aggregates=exclude_aggregates,
+        min_variable_coverage=min_variable_coverage,
+        year_from=year_from,
+        year_to=year_to,
+        area_codes=area_codes,
+        flag_filter=flag_filter,
+        with_registry=True,
+    )
 
 
-@st.cache_data(show_spinner="Loading, filtering, and transforming the domain's series...")
+@st.cache_resource(show_spinner="Transforming the domain's series...")
 def _standardized_matrix(
     domain_code: str,
     exclude_aggregates: bool,
@@ -87,24 +86,18 @@ def _standardized_matrix(
     area_codes: tuple[str, ...] | None = None,
     flag_filter: str = DEFAULT_FLAG_FILTER,
 ):
-    """Reuses the same rebuild + standardise pipeline the Leaderboard scatter
-    and `faostat-corr correlate` use (app/rebuild.py, transform/standardize.py)
-    so the heatmap applies the identical aggregate-exclusion, coverage,
-    winsorisation, and year/area/flag scope (review items B4/A1) as the rest
-    of the app, rather than a page-specific variant."""
-    transformed, variables, _ = rebuild_transformed_matrix(
-        [domain_code],
-        exclude_aggregates=exclude_aggregates,
-        min_variable_coverage=min_variable_coverage,
-        transform=transform,
-        method=method,
-        winsorize=winsorize,
-        year_from=year_from,
-        year_to=year_to,
-        area_codes=list(area_codes) if area_codes else None,
-        flag_filter=flag_filter,
+    """The same transform -> winsorize -> (rank) -> standardise pipeline the
+    Leaderboard scatter and `faostat-corr correlate` use (app/rebuild.py,
+    transform/standardize.py), run on the cached _scope rather than a fresh
+    load, so the heatmap applies the identical aggregate-exclusion,
+    coverage, winsorisation, and year/area/flag scope (review items B4/A1)."""
+    wide = _scope(
+        domain_code, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes, flag_filter
+    ).wide
+    transformed = transform_values(
+        wide.values, wide.observation_keys, transform=transform, method=method, winsorize=winsorize
     )
-    return standardize_columns(transformed, variables)
+    return standardize_columns(transformed, wide.variables)
 
 
 domains = list_cached_domains()
@@ -162,6 +155,9 @@ year_from = year_scope_cols[0].number_input(
 year_to = year_scope_cols[1].number_input(
     "Year to", min_value=1900, max_value=2100, value=None, step=1, placeholder="any"
 )
+if year_from is not None and year_to is not None and year_from > year_to:
+    st.warning("Year from must be less than or equal to Year to.")
+    st.stop()
 area_scope_mode = st.sidebar.radio(
     "Area scope", ("All areas", "Custom area-code list", "Named region/group"), horizontal=True
 )
@@ -210,9 +206,38 @@ flag_filter = st.sidebar.selectbox(
     "'official_only' keeps only official (or unflagged pre-flag-era) cells.",
 )
 
-registry = _registry(domain, year_from, year_to, area_codes, flag_filter)
-if registry.empty:
-    st.error(f"No cached raw data for domain {domain!r} under the active scope.")
+try:
+    registry = _scope(
+        domain, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes, flag_filter
+    ).registry
+    standardized, variables = _standardized_matrix(
+        domain,
+        exclude_aggregates,
+        min_variable_coverage,
+        transform,
+        method,
+        winsorize,
+        year_from,
+        year_to,
+        area_codes,
+        flag_filter,
+    )
+except FileNotFoundError as exc:
+    st.error(str(exc))
+    st.stop()
+except (KeyError, ValueError) as exc:
+    # KeyError: filter_by_flag on a cache built before flag tracking.
+    st.error(
+        f"Couldn't load domain {domain} under the active scope: {exc}\n\n"
+        f"Rebuild the cache with `faostat-corr build --domain {domain}`, "
+        "or set the observation flag filter back to 'all'."
+    )
+    st.stop()
+if registry is None or registry.empty:
+    st.warning(
+        f"No variables are left for domain {domain} under the active scope. Relax the year "
+        "range, area scope, observation flag filter, or minimum variable coverage in the sidebar."
+    )
     st.stop()
 
 labels_lookup = dict(zip(registry["variable_id"], registry["label"]))
@@ -235,23 +260,6 @@ max_variables = st.number_input(
     "overlap and the matrix stops being legible, well before it's large enough "
     "to be a memory concern.",
 )
-
-try:
-    standardized, variables = _standardized_matrix(
-        domain,
-        exclude_aggregates,
-        min_variable_coverage,
-        transform,
-        method,
-        winsorize,
-        year_from,
-        year_to,
-        area_codes,
-        flag_filter,
-    )
-except FileNotFoundError as exc:
-    st.error(str(exc))
-    st.stop()
 
 if element_choice == ANY_ELEMENT:
     candidate_variables = variables
@@ -301,7 +309,7 @@ r, n = masked_pearson(submatrix, min_overlap=int(min_overlap))
 
 cell_df = heatmap_dataframe(r, n, capped_variables, labels_lookup)
 
-st.altair_chart(heatmap_chart(cell_df), use_container_width=True)
+st.altair_chart(heatmap_chart(cell_df), width="stretch")
 
 st.caption(
     "New to these numbers? See \"Understanding the correlations\" in the README "
@@ -338,8 +346,7 @@ export_df = (
     .drop(columns=["var_a", "var_b"])
 )
 export_df["domain"] = domain
-export_df["generated_at"] = datetime.now(timezone.utc).isoformat()
-export_df["package_version"] = export_package_version
+export_df = with_provenance(export_df, export_package_version)
 
 config = {
     "generated_at": export_df["generated_at"].iloc[0] if len(export_df) else None,
@@ -369,16 +376,4 @@ column_notes = {
 }
 about = build_about_sheet(config, column_notes)
 
-csv_col, xlsx_col = st.columns(2)
-csv_col.download_button(
-    "Download CSV",
-    data=to_csv_bytes(export_df),
-    file_name=timestamped_filename("heatmap_pairs", "csv"),
-    mime="text/csv",
-)
-xlsx_col.download_button(
-    "Download Excel",
-    data=to_excel_bytes(export_df, about=about),
-    file_name=timestamped_filename("heatmap_pairs", "xlsx"),
-    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-)
+render_export_buttons(export_df, about=about, prefix="heatmap_pairs")

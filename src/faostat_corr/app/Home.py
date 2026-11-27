@@ -8,12 +8,13 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from faostat_corr.app.components import render_export_buttons
 from faostat_corr.app.export import (
     build_about_sheet,
     package_version,
     timestamped_filename,
     to_csv_bytes,
-    to_excel_bytes,
+    with_provenance,
 )
 from faostat_corr.app.plotting import (
     country_correlation_histogram,
@@ -23,11 +24,11 @@ from faostat_corr.app.plotting import (
     residual_highlighted_scatter,
     scatter_dataframe,
 )
-from faostat_corr.app.rebuild import rebuild_pair_series, transform_values
+from faostat_corr.app.rebuild import rebuild_pair_flags, rebuild_pair_series, transform_values
 from faostat_corr.domains import domain_help, domain_label
 from faostat_corr.engine.backtest import DEFAULT_SEED as BACKTEST_SEED
 from faostat_corr.engine.backtest import HOLDOUT_SCHEMES as BACKTEST_HOLDOUT_SCHEMES
-from faostat_corr.engine.backtest import run_backtest
+from faostat_corr.engine.backtest import combine_backtests, run_backtest
 from faostat_corr.engine.correlate import (
     DEFAULT_MIN_OVERLAP,
     official_share_one_vs_all,
@@ -58,7 +59,7 @@ from faostat_corr.transform.filters import (
 from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER, FLAG_FILTERS
 from faostat_corr.transform.scope import Scope, build_scope
 from faostat_corr.transform.standardize import standardize_columns
-from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORMS, lag_matrix
+from faostat_corr.transform.transforms import DEFAULT_WINSORIZE_LIMIT, TRANSFORMS, lag_candidates
 
 METHODS = ("pearson", "spearman")
 STALE_WARNING_HOURS = 24.0
@@ -184,6 +185,87 @@ def _raw_matrix(
     return scope.wide, scope.official
 
 
+@st.cache_data(show_spinner="Rebuilding the selected pair...")
+def _pair_detail(
+    target: tuple[str, str, str],
+    candidate: tuple[str, str, str],
+    exclude_aggregates: bool,
+    transform: str,
+    method: str,
+    winsorize: float,
+    year_from: int | None,
+    year_to: int | None,
+    area_codes: tuple[str, ...] | None,
+    flag_filter: str,
+    lag: int,
+    area_labels: dict[str, str],
+) -> dict:
+    """Everything the detail panel draws for one (target, candidate) pair,
+    cached as one unit so switching the country in the time-series picker
+    (or any other rerun) doesn't reload parquet files or refit Theil-Sen.
+
+    The candidate is lagged by `lag` years throughout (transformed series,
+    raw levels, flags), matching the ranked list's own alignment."""
+    pair_args = dict(
+        exclude_aggregates=exclude_aggregates,
+        year_from=year_from,
+        year_to=year_to,
+        area_codes=list(area_codes) if area_codes else None,
+        flag_filter=flag_filter,
+    )
+    values_a, values_b, pair_keys = rebuild_pair_series(
+        target, candidate, transform=transform, method=method, winsorize=winsorize, lag=lag, **pair_args
+    )
+    exact_r = None
+    if method == "spearman":
+        # The ranked list's own r ranks each variable's whole column once
+        # (transform.transforms.rank_transform), an approximation for speed
+        # (review item C); re-fetching under method="pearson" skips that
+        # step, giving the raw transformed values exact_spearman then ranks
+        # fresh within just this pair's overlap.
+        raw_a, raw_b, raw_keys = rebuild_pair_series(
+            target, candidate, transform=transform, method="pearson", winsorize=winsorize, lag=lag, **pair_args
+        )
+        exact_r = exact_spearman(scatter_dataframe(raw_a, raw_b, raw_keys))
+
+    level_a, level_b, level_keys = rebuild_pair_series(
+        target, candidate, transform="levels", method="pearson", winsorize=0.0, lag=lag, **pair_args
+    )
+
+    # Residual-based validation (review item B5): a robust fit flags the
+    # country-years that stand out most from the relationship, for a data
+    # reviewer to look at - not to exclude anything, just to surface it.
+    # x_raw/y_raw are the same cells' raw levels (from the levels rebuild
+    # above), looked up by observation key since the levels series can have
+    # a different NaN pattern than the transformed one (e.g. logdiff has no
+    # value at all in a country's first in-scope year, levels does).
+    level_lookup_a = dict(zip(level_keys, level_a))
+    level_lookup_b = dict(zip(level_keys, level_b))
+    x_raw = np.array([level_lookup_a.get(k, np.nan) for k in pair_keys])
+    y_raw = np.array([level_lookup_b.get(k, np.nan) for k in pair_keys])
+    # FAOSTAT observation flags of the raw cells behind each point - the
+    # candidate's at (area, year - lag) when lagged.
+    flags = rebuild_pair_flags(target, candidate, **pair_args)
+    x_flags = [flags[target].get((area, year), "") for area, year in pair_keys]
+    y_flags = [flags[candidate].get((area, year - lag), "") for area, year in pair_keys]
+    flagged = compute_residuals(
+        values_a, values_b, x_raw, y_raw, pair_keys,
+        x_obs_flags=x_flags, y_obs_flags=y_flags, area_labels=area_labels,
+    )
+    return {
+        "values_a": values_a,
+        "values_b": values_b,
+        "pair_keys": pair_keys,
+        "level_a": level_a,
+        "level_b": level_b,
+        "level_keys": level_keys,
+        "flagged": flagged,
+        "per_country_r": per_country_correlations(values_a, values_b, pair_keys),
+        "exact_r": exact_r,
+        "has_flags": bool(flags[target] or flags[candidate]),
+    }
+
+
 cached_domains = list_cached_domains()
 if not cached_domains:
     st.info(
@@ -220,6 +302,9 @@ year_from = year_scope_cols[0].number_input(
 year_to = year_scope_cols[1].number_input(
     "Year to", min_value=1900, max_value=2100, value=None, step=1, placeholder="any"
 )
+if year_from is not None and year_to is not None and year_from > year_to:
+    st.warning("Year from must be less than or equal to Year to.")
+    st.stop()
 area_scope_mode = st.sidebar.radio(
     "Area scope", ("All areas", "Custom area-code list", "Named region/group"), horizontal=True
 )
@@ -308,9 +393,10 @@ lag = st.sidebar.selectbox(
     help="Correlate the target at year t against each candidate's own "
     "value at year t - lag (review item A7), for a predictor that might "
     "lead the target rather than move with it in the same year. Applies "
-    "to the ranked list only - the detail panel below always shows the "
-    "unlagged relationship. Explorer-only: never used for the correlation "
-    "store's own top-K build.",
+    "throughout this page: ranking, gap coverage (a candidate present at "
+    "t - lag covers a target gap at t), official share, per-country spread, "
+    "the backtest, and the detail panel. Explorer-only: never used for the "
+    "correlation store's own top-K build.",
 )
 min_variable_coverage = st.sidebar.slider(
     "Minimum variable coverage (fill rate)",
@@ -365,6 +451,23 @@ try:
     )
 except FileNotFoundError as exc:
     st.error(str(exc))
+    st.stop()
+except (KeyError, ValueError) as exc:
+    # KeyError: filter_by_flag on a cache built before flag tracking
+    # existed; ValueError: an invalid scope argument. Either way a clear
+    # message and the remediation beat a traceback in the browser.
+    st.error(
+        f"Couldn't load the selected scope: {exc}\n\n"
+        f"Rebuild the cache with `faostat-corr build --domain {' --domain '.join(domains)}`, "
+        "or set the observation flag filter back to 'all'."
+    )
+    st.stop()
+
+if not standardized_variables:
+    st.warning(
+        "No variables are left under the active scope. Relax the year range, area scope, "
+        "observation flag filter, or minimum variable coverage in the sidebar."
+    )
     st.stop()
 
 st.caption(
@@ -457,11 +560,7 @@ if target is not None:
     # one_vs_all_ranked (unmodified) correlates the target at year t
     # against each *candidate's* value at year t - lag, without touching
     # the target-vs-target self-comparison it already excludes.
-    if lag:
-        lagged_matrix = lag_matrix(standardized, observation_keys, lag)
-        lagged_matrix[:, target_index] = standardized[:, target_index]
-    else:
-        lagged_matrix = standardized
+    lagged_matrix = lag_candidates(standardized, observation_keys, lag, target_index)
 
     ranked = one_vs_all_ranked(
         lagged_matrix,
@@ -496,8 +595,22 @@ if target is not None:
         flag_filter,
     )
     raw_target_index = raw.variables.index(target)
-    gap_df = gap_coverage(raw.values, raw_target_index, raw.observation_keys)
+    # The candidate lag applies to raw presence and flags too: a lag-1
+    # candidate covers a target gap at (area, t) if it is present at
+    # (area, t - 1), and its official share is measured on that alignment.
+    raw_values = lag_candidates(raw.values, raw.observation_keys, lag, raw_target_index)
+    official_values = (
+        lag_candidates(official, raw.observation_keys, lag, raw_target_index)
+        if official is not None
+        else None
+    )
+    gap_df = gap_coverage(raw_values, raw_target_index, raw.observation_keys)
     gap_df["variable_id"] = raw.variables
+    # Read from gap_df (the target's own row), not from `ranked`: ranked may
+    # be empty after min_overlap or hide_mechanical even when the target
+    # has missing cells.
+    target_missing_value = gap_df["target_missing_n"].iloc[raw_target_index]
+    target_missing_n = 0 if pd.isna(target_missing_value) else int(target_missing_value)
     ranked = ranked.merge(
         gap_df[["variable_id", "target_missing_n", "gap_fill_n", "gap_fill_share", "gap_fill_recent_share"]],
         on="variable_id",
@@ -518,7 +631,7 @@ if target is not None:
         {
             "variable_id": raw.variables,
             "official_share": official_share_one_vs_all(
-                raw.values, official, raw_target_index, min_overlap=int(min_overlap)
+                raw_values, official_values, raw_target_index, min_overlap=int(min_overlap)
             ),
         }
     )
@@ -549,8 +662,11 @@ if target is not None:
     top_candidates = ranked.head(TOP_N_CANDIDATES)
     top_candidate_indices = [standardized_variables.index(v) for v in top_candidates["variable_id"]]
     pooled_r_lookup = dict(zip(top_candidate_indices, top_candidates["r"]))
+    # lagged_matrix, not standardized: pooled_r_lookup holds the *lagged*
+    # pooled r, so the per-country r it is compared against (median_r,
+    # same_sign_share) must come from the same lagged alignment.
     spread_table = country_spread_table(
-        standardized, target_index, top_candidate_indices, observation_keys, pooled_r_lookup,
+        lagged_matrix, target_index, top_candidate_indices, observation_keys, pooled_r_lookup,
     )
     # dtype=object explicitly: an empty spread_table (e.g. no candidates
     # cleared min_overlap under the active scope) would otherwise infer
@@ -581,12 +697,12 @@ if target is not None:
     if lag:
         st.caption(
             f"Candidate lag = **{lag} year(s)**: each candidate's own value at "
-            f"year t - {lag} is correlated against the target at year t. The "
-            "detail panel below (scatter, backtest, residuals, per-country "
-            "spread) always shows the unlagged relationship."
+            f"year t - {lag} is correlated against the target at year t. Gap "
+            "coverage, official share, per-country spread, the backtest, and the "
+            "detail panel all use the same lagged alignment."
         )
     st.caption(
-        f"Target is missing {int(ranked['target_missing_n'].iloc[0]) if len(ranked) else 0:,} "
+        f"Target is missing {target_missing_n:,} "
         "eligible cells (countries where it has any data, years from its own first "
         "reported year to the cache's last year). gap_fill_share/gap_fill_recent_share "
         "are the share of those a candidate is present for, overall and in the most "
@@ -606,6 +722,7 @@ if target is not None:
         hide_index=True,
         on_select="rerun",
         selection_mode="single-row",
+        key="ranked_correlates",
     )
     st.caption(
         "n_areas/n_years are the distinct countries/years behind a pair's overlap - "
@@ -634,8 +751,7 @@ if target is not None:
     )
     export_df["target"] = labels_lookup.get(target, str(target))
     export_df["target_variable_id"] = str(target)
-    export_df["generated_at"] = datetime.now(timezone.utc).isoformat()
-    export_df["package_version"] = export_package_version
+    export_df = with_provenance(export_df, export_package_version)
 
     config = {
         "generated_at": export_df["generated_at"].iloc[0] if len(export_df) else None,
@@ -690,19 +806,7 @@ if target is not None:
     }
     about = build_about_sheet(config, column_notes)
 
-    csv_col, xlsx_col = st.columns(2)
-    csv_col.download_button(
-        "Download CSV",
-        data=to_csv_bytes(export_df),
-        file_name=timestamped_filename("correlates_of_one", "csv"),
-        mime="text/csv",
-    )
-    xlsx_col.download_button(
-        "Download Excel",
-        data=to_excel_bytes(export_df, about=about),
-        file_name=timestamped_filename("correlates_of_one", "xlsx"),
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
+    render_export_buttons(export_df, about=about, prefix="correlates_of_one")
 
     # Out-of-sample backtest (review item B3): a simple, transparent
     # benchmark for whether a candidate could actually stand in for missing
@@ -738,7 +842,7 @@ if target is not None:
     if not backtest_candidates:
         st.caption("Select up to five candidates above to run the backtest.")
     else:
-        backtest_tables = []
+        backtest_results = {}
         for backtest_candidate in backtest_candidates:
             candidate_label = labels_lookup.get(backtest_candidate, str(backtest_candidate))
             if backtest_candidate not in raw.variables:
@@ -747,28 +851,26 @@ if target is not None:
                     "active filters, so it can't be backtested."
                 )
                 continue
-            backtest_result = run_backtest(
+            backtest_results[candidate_label] = run_backtest(
                 raw.values[:, raw_target_index],
                 raw.values[:, raw.variables.index(backtest_candidate)],
                 raw.observation_keys,
                 scheme=backtest_scheme,
                 seed=BACKTEST_SEED,
+                lag=lag,
             )
-            backtest_result.insert(0, "candidate", candidate_label)
-            backtest_tables.append(backtest_result)
-        if backtest_tables:
-            st.dataframe(
-                pd.concat(backtest_tables, ignore_index=True),
-                width="stretch",
-                hide_index=True,
-            )
+        backtest_table = combine_backtests(backtest_results)
+        if not backtest_table.empty:
+            st.dataframe(backtest_table, width="stretch", hide_index=True)
             st.caption(
                 "mae: mean absolute error (target's own units). mdape: median "
                 "absolute percentage error. coverage: share of holdout cells the "
                 "method could predict at all. `ratio`/`log_linear` are fitted on "
-                "training cells only; `carry_forward`/`linear_interpolation`/"
-                "`country_trend` are simple baselines that ignore the candidate "
-                "entirely, for comparison."
+                "training cells only. The target-only baselines (`carry_forward`/"
+                "`linear_interpolation`/`country_trend`) ignore the candidate, so "
+                "they are shown once. beats_best_baseline_pp: percentage points of "
+                "MdAPE below the best baseline (positive = better than every baseline)."
+                + (f" Candidates are lagged by {lag} year(s)." if lag else "")
             )
 
     # Detail panel (review item B2): a scatter of the selected correlate,
@@ -784,18 +886,14 @@ if target is not None:
     candidate = ranked.iloc[selected_rows[0]]["variable_id"]
     st.subheader(f"{labels_lookup.get(target, str(target))} vs {labels_lookup.get(candidate, str(candidate))}")
 
+    area_labels = _scope(
+        domains, exclude_aggregates, min_variable_coverage, year_from, year_to, area_codes, flag_filter
+    ).area_labels
+    lag_note = f" (lagged by {lag} yr)" if lag else ""
     try:
-        values_a, values_b, pair_keys = rebuild_pair_series(
-            target,
-            candidate,
-            exclude_aggregates=exclude_aggregates,
-            transform=transform,
-            method=method,
-            winsorize=winsorize,
-            year_from=year_from,
-            year_to=year_to,
-            area_codes=list(area_codes) if area_codes else None,
-            flag_filter=flag_filter,
+        detail = _pair_detail(
+            target, candidate, exclude_aggregates, transform, method, winsorize,
+            year_from, year_to, area_codes, flag_filter, lag, area_labels,
         )
     except ValueError:
         st.warning(
@@ -804,56 +902,25 @@ if target is not None:
             "currently excluded), so it can't be plotted here."
         )
         st.stop()
+    values_a, values_b, pair_keys = detail["values_a"], detail["values_b"], detail["pair_keys"]
+    level_a, level_b, level_keys = detail["level_a"], detail["level_b"], detail["level_keys"]
+    flagged = detail["flagged"]
 
-    scatter = scatter_dataframe(values_a, values_b, pair_keys)
+    scatter = scatter_dataframe(values_a, values_b, pair_keys, area_labels)
     detail_r, detail_n = recompute_r_n(scatter)
     st.caption(
-        f"transform = **{transform}**, method = **{method}** - r = {detail_r:.3f}, "
-        f"n = {detail_n:,} on these {len(scatter):,} plotted points."
+        f"transform = **{transform}**, method = **{method}**"
+        + (f", candidate lagged by **{lag} year(s)**" if lag else "")
+        + f" - r = {detail_r:.3f}, n = {detail_n:,} on these {len(scatter):,} plotted points."
     )
-
-    if method == "spearman":
-        # The ranked list's own r ranks each variable's whole column once
-        # (transform.transforms.rank_transform), an approximation for speed
-        # (review item C); re-fetching under method="pearson" skips that
-        # step, giving the raw transformed values exact_spearman then ranks
-        # fresh within just this pair's overlap.
-        raw_a, raw_b, raw_keys = rebuild_pair_series(
-            target, candidate, exclude_aggregates=exclude_aggregates, transform=transform,
-            method="pearson", winsorize=winsorize,
-            year_from=year_from, year_to=year_to,
-            area_codes=list(area_codes) if area_codes else None,
-            flag_filter=flag_filter,
-        )
-        exact_r = exact_spearman(scatter_dataframe(raw_a, raw_b, raw_keys))
+    if detail["exact_r"] is not None:
         st.caption(
             f"Exact Spearman on this pair's own overlap (re-ranked from scratch): "
-            f"r = {exact_r:.3f}, vs the whole-column-ranking approximation above: "
+            f"r = {detail['exact_r']:.3f}, vs the whole-column-ranking approximation above: "
             f"r = {detail_r:.3f}."
         )
 
-    level_a, level_b, level_keys = rebuild_pair_series(
-        target, candidate, exclude_aggregates=exclude_aggregates, transform="levels",
-        method="pearson", winsorize=0.0,
-        year_from=year_from, year_to=year_to,
-        area_codes=list(area_codes) if area_codes else None,
-        flag_filter=flag_filter,
-    )
-
-    # Residual-based validation (review item B5): a robust fit flags the
-    # country-years that stand out most from the relationship, for a data
-    # reviewer to look at - not to exclude anything, just to surface it.
-    # x_raw/y_raw are the same cells' raw levels (from the levels rebuild
-    # above), looked up by observation key since the levels series can have
-    # a different NaN pattern than the transformed one (e.g. logdiff has no
-    # value at all in a country's first in-scope year, levels does).
-    level_lookup_a = dict(zip(level_keys, level_a))
-    level_lookup_b = dict(zip(level_keys, level_b))
-    scatter_x_raw = np.array([level_lookup_a.get(k, np.nan) for k in pair_keys])
-    scatter_y_raw = np.array([level_lookup_b.get(k, np.nan) for k in pair_keys])
-    flagged = compute_residuals(values_a, values_b, scatter_x_raw, scatter_y_raw, pair_keys)
-
-    st.altair_chart(residual_highlighted_scatter(scatter, flagged), use_container_width=True)
+    st.altair_chart(residual_highlighted_scatter(scatter, flagged), width="stretch")
 
     if not flagged.empty:
         st.caption(
@@ -861,13 +928,15 @@ if target is not None:
             "from a robust (Theil-Sen) fit, highlighted above in red - a data-quality "
             "screening aid, not a claim that these points are wrong. `x`/`y` are the "
             "transformed values the fit used; `x_raw`/`y_raw` are the same cells' raw "
-            "levels for context."
+            "levels for context; `x_obs_flag`/`y_obs_flag` are the FAOSTAT observation "
+            "flags of those raw cells (blank when the cache predates flag tracking)."
+            + (f" The candidate (y) is lagged by {lag} year(s)." if lag else "")
         )
-        st.dataframe(
-            flagged[["area", "year", "x_raw", "y_raw", "x", "y", "standardized_residual", "flag"]],
-            width="stretch",
-            hide_index=True,
-        )
+        review_columns = [
+            "area_name", "area", "year", "x_raw", "y_raw", "x", "y",
+            "standardized_residual", "severity", "x_obs_flag", "y_obs_flag",
+        ]
+        st.dataframe(flagged[review_columns], width="stretch", hide_index=True)
         pair_slug = re.sub(
             r"[^A-Za-z0-9]+", "_",
             f"{labels_lookup.get(target, str(target))}_vs_"
@@ -875,7 +944,7 @@ if target is not None:
         ).strip("_")[:80]
         st.download_button(
             "Download for data review",
-            data=to_csv_bytes(flagged),
+            data=lambda: to_csv_bytes(flagged),
             file_name=timestamped_filename(f"data_review_{pair_slug}", "csv"),
             mime="text/csv",
         )
@@ -883,7 +952,7 @@ if target is not None:
     # Per-country correlation spread for this specific pair (review item
     # A6): a small distribution alongside the pooled r/n above, showing how
     # consistent the relationship is across individual countries.
-    candidate_per_country_r = per_country_correlations(values_a, values_b, pair_keys)
+    candidate_per_country_r = detail["per_country_r"]
     if len(candidate_per_country_r) > 0:
         spread_summary = summarize_country_spread(candidate_per_country_r, detail_r)
         st.caption(
@@ -893,9 +962,7 @@ if target is not None:
             f"{spread_summary['same_sign_share']:.0%} of "
             f"{spread_summary['n_countries']} countries share the pooled r's sign."
         )
-        st.altair_chart(
-            country_correlation_histogram(candidate_per_country_r), use_container_width=True
-        )
+        st.altair_chart(country_correlation_histogram(candidate_per_country_r), width="stretch")
     else:
         st.caption(
             f"No country has at least {MIN_COUNTRY_YEARS} shared years with this pair, "
@@ -907,7 +974,8 @@ if target is not None:
             key[0]
             for key, a, b in zip(level_keys, level_a, level_b)
             if not (np.isnan(a) or np.isnan(b))
-        }
+        },
+        key=lambda code: (area_labels.get(code, code).lower(), code),
     )
     if not areas_with_both:
         st.info("No country has both variables present, so no time series can be shown.")
@@ -916,13 +984,14 @@ if target is not None:
             "Country (time series in raw levels, each indexed to 100 at its first "
             "shared year - the two variables are rarely on comparable scales)",
             areas_with_both,
+            format_func=lambda code: f"{area_labels.get(code, code)} ({code})",
         )
         time_series = indexed_time_series(level_a, level_b, level_keys, area_choice)
         if time_series.empty:
-            st.info(f"No shared years for {area_choice}.")
+            st.info(f"No shared years for {area_labels.get(area_choice, area_choice)}.")
         else:
             st.line_chart(
                 time_series.set_index("year")[["a_index", "b_index"]].rename(
-                    columns={"a_index": "target", "b_index": "predictor"}
+                    columns={"a_index": "target", "b_index": f"predictor{lag_note}"}
                 )
             )

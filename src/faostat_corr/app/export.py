@@ -75,3 +75,14 @@ def to_excel_bytes(df: pd.DataFrame, about: pd.DataFrame | None = None) -> bytes
             df.to_excel(writer, index=False, sheet_name="Data")
             about.to_excel(writer, index=False, sheet_name="About")
     return buffer.getvalue()
+
+
+def with_provenance(df: pd.DataFrame, package_version_value: str) -> pd.DataFrame:
+    """A copy of `df` with `generated_at` (UTC ISO timestamp) and
+    `package_version` columns appended - the per-row export provenance every
+    page attaches (review item B6). Cheap and eager, unlike the CSV/Excel
+    serialisation, which the pages defer until a download is clicked."""
+    stamped = df.copy()
+    stamped["generated_at"] = datetime.now(timezone.utc).isoformat()
+    stamped["package_version"] = package_version_value
+    return stamped

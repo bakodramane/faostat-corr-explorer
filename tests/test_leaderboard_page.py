@@ -136,20 +136,33 @@ def _capture_export_df(monkeypatch) -> dict:
     `_merge_variable_details`'s per-side code/unit columns, and the About
     sheet's config dict) rather than only that the page runs without
     raising."""
-    captured: dict = {}
-    real_to_csv_bytes = export_module.to_csv_bytes
+    captured: dict = {"serialised": []}
+    real_with_provenance = export_module.with_provenance
     real_build_about_sheet = export_module.build_about_sheet
+    real_to_csv_bytes = export_module.to_csv_bytes
+    real_to_excel_bytes = export_module.to_excel_bytes
 
-    def _capturing_to_csv_bytes(df):
-        captured["export_df"] = df.copy()
-        return real_to_csv_bytes(df)
+    def _capturing_with_provenance(df, version):
+        result = real_with_provenance(df, version)
+        captured["export_df"] = result.copy()
+        return result
 
     def _capturing_build_about_sheet(config, column_notes):
         captured["about_config"] = dict(config)
         return real_build_about_sheet(config, column_notes)
 
-    monkeypatch.setattr(export_module, "to_csv_bytes", _capturing_to_csv_bytes)
+    def _recording_to_csv_bytes(df):
+        captured["serialised"].append("csv")
+        return real_to_csv_bytes(df)
+
+    def _recording_to_excel_bytes(df, about=None):
+        captured["serialised"].append("xlsx")
+        return real_to_excel_bytes(df, about=about)
+
+    monkeypatch.setattr(export_module, "with_provenance", _capturing_with_provenance)
     monkeypatch.setattr(export_module, "build_about_sheet", _capturing_build_about_sheet)
+    monkeypatch.setattr(export_module, "to_csv_bytes", _recording_to_csv_bytes)
+    monkeypatch.setattr(export_module, "to_excel_bytes", _recording_to_excel_bytes)
     return captured
 
 
@@ -205,6 +218,8 @@ def test_leaderboard_export_wired_with_full_provenance_and_no_exception(monkeypa
     assert len(board) == 1
 
     export_df = captured["export_df"]
+    # v0.9.0: nothing is serialised until a download button is clicked.
+    assert captured["serialised"] == []
     assert export_df.iloc[0]["config_hash"] == "fullhash"
     assert export_df.iloc[0]["element_code_a"] == "5510"
     assert export_df.iloc[0]["item_a"] == "Wheat"
@@ -289,3 +304,50 @@ def test_leaderboard_export_merges_codes_across_two_domains_without_desyncing_ro
     assert (export_df["unit_b"] == "ha").all()
     assert (export_df["item_a"] == "Wheat").all()
     assert (export_df["item_b"] == "Wheat").all()
+
+
+def test_leaderboard_hides_mirrored_pairs_and_loads_each_registry_once(monkeypatch, tmp_path):
+    """v0.9.0: (A, B) and (B, A) collapse to one row by default, and the
+    labels plus the export's codes come from a single parquet read per
+    domain rather than two."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    _patch_correlation_store(monkeypatch, tmp_path)
+    save_raw("QCL", _qcl_raw(), source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+
+    import faostat_corr.storage.cache as cache_module
+
+    calls: list[list[str]] = []
+    real_load_raw_multi = cache_module.load_raw_multi
+
+    def _counting_load_raw_multi(domains, *args, **kwargs):
+        calls.append(list(domains))
+        return real_load_raw_multi(domains, *args, **kwargs)
+
+    monkeypatch.setattr(cache_module, "load_raw_multi", _counting_load_raw_multi)
+
+    conn = correlation_store_module.open_store()
+    block = pd.DataFrame(
+        {
+            "var_a": [("QCL", "5510", "15"), ("QCL", "5312", "15")],
+            "var_b": [("QCL", "5312", "15"), ("QCL", "5510", "15")],
+            "r": [0.9, 0.9],
+            "n": [30, 30],
+            "relationship": ["none", "none"],
+        }
+    )
+    write_topk_block(
+        conn, block, method="pearson", transform="growth", config_hash="mirrorhash",
+        exclude_aggregates=True, min_variable_coverage=0.0,
+    )
+
+    at = AppTest.from_file(str(LEADERBOARD_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+    assert len(at.dataframe[0].value) == 1
+    assert calls == [["QCL"]]
+
+    mirror = next(cb for cb in at.sidebar.checkbox if "mirrored duplicate" in cb.label)
+    mirror.set_value(False).run(timeout=30)
+    assert not at.exception
+    assert len(at.dataframe[0].value) == 2

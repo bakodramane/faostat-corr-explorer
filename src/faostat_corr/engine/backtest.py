@@ -3,6 +3,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from faostat_corr.transform.transforms import lag_candidates
+
 # review item B3: how well a candidate could actually stand in for a missing
 # target value, not just how well the two co-move - a benchmark for
 # imputation usability, distinct from (and simpler than) the imputation
@@ -253,6 +255,7 @@ def run_backtest(
     *,
     scheme: str = "random",
     seed: int = DEFAULT_SEED,
+    lag: int = 0,
 ) -> pd.DataFrame:
     """Out-of-sample backtest of one predictor for one target (review item
     B3): two models (`ratio`, `log_linear`) fitted on training cells only,
@@ -269,9 +272,19 @@ def run_backtest(
     An empty result (no rows) means there was nothing to hold out - the
     target has no observations at all, or the holdout draw was empty
     (only possible with too few observed cells for `RANDOM_HOLDOUT_FRACTION`
-    to round up to at least one)."""
+    to round up to at least one).
+
+    `lag` (default 0) shifts the predictor so the target at year t is paired
+    with the predictor's value at (area, t - lag), as for a nowcasting
+    predictor that is only available with a delay."""
     if scheme not in HOLDOUT_SCHEMES:
         raise ValueError(f"Unknown holdout scheme: {scheme!r} (expected one of {HOLDOUT_SCHEMES})")
+
+    if lag:
+        # Pair the target at year t with the predictor's own value at
+        # t - lag (the Explorer's candidate lag), keeping raw-level dtype.
+        stacked = np.column_stack([target_values, predictor_values]).astype(np.float64)
+        predictor_values = lag_candidates(stacked, observation_keys, lag, target_index=0)[:, 1]
 
     frame = _pair_frame(target_values, predictor_values, observation_keys)
     if frame.empty:
@@ -302,3 +315,46 @@ def run_backtest(
 
     rows = [{"method": name, **_compute_metrics(actual, predicted)} for name, predicted in results]
     return pd.DataFrame(rows, columns=_METRIC_COLUMNS)
+
+
+MODEL_METHODS = ("ratio", "log_linear")
+BASELINE_LABEL = "Baseline (target only)"
+
+
+def combine_backtests(results: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Stack several `run_backtest` outputs (one per candidate, keyed by the
+    candidate's display label) into one comparison table without repeating
+    the target-only baselines.
+
+    The baselines (`carry_forward`, `linear_interpolation`, `country_trend`)
+    never look at the predictor, so they are identical for every candidate
+    tested against the same target under the same scheme and seed. They
+    appear once, first, with `candidate` set to `BASELINE_LABEL`, followed by
+    each candidate's own `ratio` and `log_linear` rows.
+
+    Adds `beats_best_baseline_pp`: how many percentage points of MdAPE a row
+    is below the best (lowest) baseline MdAPE - positive means the model does
+    better than every baseline, negative means worse. NaN for the baseline
+    rows themselves, and wherever either MdAPE is NaN."""
+    columns = ["candidate", *_METRIC_COLUMNS, "beats_best_baseline_pp"]
+    non_empty = {label: frame for label, frame in results.items() if not frame.empty}
+    if not non_empty:
+        return pd.DataFrame(columns=columns)
+
+    first = next(iter(non_empty.values()))
+    baselines = first.loc[~first["method"].isin(MODEL_METHODS)].copy()
+    baselines.insert(0, "candidate", BASELINE_LABEL)
+
+    model_rows = []
+    for label, frame in non_empty.items():
+        models = frame.loc[frame["method"].isin(MODEL_METHODS)].copy()
+        models.insert(0, "candidate", label)
+        model_rows.append(models)
+
+    combined = pd.concat([baselines, *model_rows], ignore_index=True)
+    best_baseline = baselines["mdape"].min(skipna=True) if len(baselines) else np.nan
+    is_model = combined["candidate"] != BASELINE_LABEL
+    combined["beats_best_baseline_pp"] = np.where(
+        is_model, best_baseline - combined["mdape"].astype(float), np.nan
+    )
+    return combined[columns]
