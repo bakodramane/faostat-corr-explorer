@@ -295,3 +295,39 @@ def test_heatmap_page_rejects_inverted_year_range(monkeypatch, tmp_path):
     year_inputs["Year to"].set_value(2005).run(timeout=30)
     assert not at.exception
     assert any("Year from must be less than or equal to Year to" in w.value for w in at.warning)
+
+
+def test_heatmap_page_item_search_cluster_toggle_and_mechanical_filter(monkeypatch, tmp_path):
+    _seed_cache(monkeypatch, tmp_path)
+    at = AppTest.from_file(str(HEATMAP_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+    all_pairs = len(at.dataframe[0].value)
+    assert "relationship" in at.dataframe[0].value.columns
+
+    hide = next(cb for cb in at.sidebar.checkbox if "related by definition" in cb.label)
+    hide.set_value(True).run(timeout=30)
+    assert not at.exception
+    assert (at.dataframe[0].value["relationship"] == "none").all()
+    assert len(at.dataframe[0].value) <= all_pairs
+    hide.set_value(False).run(timeout=30)
+
+    cluster = next(t for t in at.toggle if t.label == "Cluster similar variables")
+    cluster.set_value(False).run(timeout=30)
+    assert not at.exception
+
+    search = next(ti for ti in at.text_input if ti.label == "Item search")
+    search.input("zzz-no-such-item").run(timeout=30)
+    assert not at.exception
+    assert any("need at least 2" in w.value for w in at.warning)
+
+
+def test_heatmap_page_row_selection_opens_pair_inspector(monkeypatch, tmp_path):
+    _seed_cache(monkeypatch, tmp_path)
+    at = AppTest.from_file(str(HEATMAP_PATH), default_timeout=30)
+    at.run()
+    at.session_state["heatmap_pairs"] = {"selection": {"rows": [0], "columns": [], "cells": []}}
+    at.run(timeout=30)
+    assert not at.exception
+    assert "Pair inspector" in [h.value for h in at.subheader]
+    assert any(m.label == "Correlation (r)" for m in at.metric)

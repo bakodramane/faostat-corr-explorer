@@ -212,7 +212,8 @@ def test_leaderboard_export_wired_with_full_provenance_and_no_exception(monkeypa
     at.run()
     assert not at.exception
 
-    assert "Built **2024-01-01T00:00:00Z**" in " ".join(c.value for c in at.caption)
+    # v0.9.0: built_at is shown in a readable UTC form, not the raw ISO string.
+    assert "Built **2024-01-01 00:00 UTC (" in " ".join(c.value for c in at.caption)
 
     board = at.dataframe[0].value
     assert len(board) == 1
@@ -351,3 +352,67 @@ def test_leaderboard_hides_mirrored_pairs_and_loads_each_registry_once(monkeypat
     mirror.set_value(False).run(timeout=30)
     assert not at.exception
     assert len(at.dataframe[0].value) == 2
+
+
+def _store_pair(conn, r: float, n: int):
+    block = pd.DataFrame(
+        {
+            "var_a": [("QCL", "5510", "15")],
+            "var_b": [("QCL", "5312", "15")],
+            "r": [r],
+            "n": [n],
+            "relationship": ["none"],
+        }
+    )
+    write_topk_block(
+        conn, block, method="pearson", transform="growth", config_hash="inspecthash",
+        exclude_aggregates=True, min_variable_coverage=0.0, winsorize=0.01,
+    )
+
+
+def _select_board_row(at, row: int = 0):
+    at.session_state["leaderboard_board"] = {"selection": {"rows": [row], "columns": [], "cells": []}}
+    at.run(timeout=30)
+
+
+def test_leaderboard_pair_inspector_renders_when_stored_values_reproduce(monkeypatch, tmp_path):
+    from faostat_corr.app.plotting import recompute_r_n, scatter_dataframe
+    from faostat_corr.app.rebuild import rebuild_pair_series
+
+    _patch_data_dir(monkeypatch, tmp_path)
+    _patch_correlation_store(monkeypatch, tmp_path)
+    save_raw("QCL", _qcl_raw(), source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+    a, b, keys = rebuild_pair_series(
+        ("QCL", "5510", "15"), ("QCL", "5312", "15"), exclude_aggregates=True, transform="growth",
+        method="pearson", winsorize=0.01,
+    )
+    r, n = recompute_r_n(scatter_dataframe(a, b, keys))
+    _store_pair(correlation_store_module.open_store(), r, n)
+
+    at = AppTest.from_file(str(LEADERBOARD_PATH), default_timeout=30)
+    at.run()
+    # The small fixture's n is below the default min_overlap of 30.
+    next(ni for ni in at.sidebar.number_input if "overlap" in ni.label.lower()).set_value(1).run(timeout=30)
+    _select_board_row(at)
+    assert not at.exception
+    assert not at.error, [e.value for e in at.error]
+    labels = {m.label for m in at.metric}
+    assert {"Correlation (r)", "Overlap (n)", "95% CI", "Official share", "Country consistency"} <= labels
+    country = next(sb for sb in at.selectbox if sb.label.startswith("Country"))
+    assert "(" in country.options[0]
+
+
+def test_leaderboard_pair_inspector_refuses_to_plot_a_stale_row(monkeypatch, tmp_path):
+    _patch_data_dir(monkeypatch, tmp_path)
+    _patch_correlation_store(monkeypatch, tmp_path)
+    save_raw("QCL", _qcl_raw(), source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+    _store_pair(correlation_store_module.open_store(), 0.123, 40)
+
+    at = AppTest.from_file(str(LEADERBOARD_PATH), default_timeout=30)
+    at.run()
+    _select_board_row(at)
+    assert not at.exception
+    assert "Mismatch between the stored value" in " ".join(e.value for e in at.error)
+    assert not any(m.label == "Correlation (r)" for m in at.metric)
