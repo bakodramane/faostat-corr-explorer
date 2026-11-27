@@ -393,6 +393,12 @@ def transform_robustness_table(
     return pd.DataFrame(rows, columns=["transform", "method", "r", "n"])
 
 
+def _r2(value: float) -> str:
+    """r to two decimals, without a "-0.00"."""
+    text = f"{value:.2f}"
+    return "0.00" if text == "-0.00" else text
+
+
 def robustness_note(table: pd.DataFrame) -> str:
     """A plain-English reading of a transform_robustness_table:
     - a likely trend or scale artefact when |r| >= 0.7 in levels but below
@@ -408,8 +414,8 @@ def robustness_note(table: pd.DataFrame) -> str:
     within_log = pearson.get("within_log", np.nan)
     if abs(levels) >= 0.7 and abs(logdiff) < 0.2 and abs(within_log) < 0.2:
         return (
-            f"Likely a trend or scale artefact: r = {levels:.2f} in levels drops to {logdiff:.2f} (logdiff) "
-            f"and {within_log:.2f} (within_log) once shared trends and country size are removed."
+            f"Likely a trend or scale artefact: r = {_r2(levels)} in levels drops to {_r2(logdiff)} (logdiff) "
+            f"and {_r2(within_log)} (within_log) once shared trends and country size are removed."
         )
     strong = finite[finite.abs() >= 0.2]
     if (strong > 0).any() and (strong < 0).any():

@@ -2,6 +2,18 @@
 
 All notable changes to this project are recorded here. Versions follow [Semantic Versioning](https://semver.org/); dates are in UTC.
 
+## Unreleased
+
+### Documentation
+
+- **User Guide and figures regenerated for 0.9.0.** Chapter 5 now walks through the shared layout, the Explorer's filters and table views, the Pair Inspector's four tabs, the backtest comparison, the Leaderboard and the Heatmap. The overview, methodology (new §6.14 on consistency across transforms, and the lag now applying to the whole page), checklist, use cases and glossary are updated to match. There are seven screenshots, three of them new (`home_robustness.png`, `home_country_consistency.png`, `home_backtest.png`), each cropped to one section. `docs/tools/capture_screenshots.py` was rewritten for the new layout and takes `--chromium` / `PLAYWRIGHT_CHROMIUM` to reuse an installed browser.
+
+### Fixed
+
+- **The demo cache is now reproducible.** `scripts/make_demo_data.py` seeded its per-series generators with Python's `hash()`, which is randomised in every process, so each run wrote different data and the guide's worked-example numbers could not be reproduced. It now seeds from a CRC32 of the series codes. The guide's worked examples are updated to the reproducible values.
+- **Chart labels no longer overlap.** The transform robustness and backtest bar charts give every bar its own row, and the per-country histogram puts its pooled-r and median-r labels on separate rows pointing away from each other.
+- The robustness note no longer prints "-0.00".
+
 ## 0.9.0 - 2026-11-27
 
 ### Added - analytics and workflow (v0.9.0 milestone 3)

@@ -23,6 +23,7 @@ Run from the repository root with the virtual environment active:
 from __future__ import annotations
 
 import sys
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -35,6 +36,13 @@ from faostat_corr.storage.cache import save_area_registry, save_raw  # noqa: E40
 from faostat_corr.storage.registry import build_area_registry  # noqa: E402
 
 RNG = np.random.default_rng(20260928)
+
+
+def _stable_seed(*parts) -> int:
+    """A per-series seed that is the same in every Python process. The
+    built-in hash() of a string is randomised per process (PYTHONHASHSEED),
+    which made this "deterministic" cache differ on every run."""
+    return zlib.crc32("|".join(map(str, parts)).encode("utf-8"))
 
 RAW_COLUMNS = [
     "Domain Code", "Domain", "Area Code", "Area", "Element Code", "Element",
@@ -108,7 +116,7 @@ def _build_qcl_rows() -> list[list]:
 
     for item_code, (item_label, base_yield) in CROPS.items():
         for area_code, area_label, size_factor in COUNTRIES:
-            rng = np.random.default_rng(hash((item_code, area_code)) % (2**32))
+            rng = np.random.default_rng(_stable_seed(item_code, area_code))
             area_harvested = _area_harvested_series(size_factor, len(YEARS), rng)
             # Yield drifts gently upward (agronomic improvement) with its own
             # noise, independent of the area-harvested noise, so production
@@ -154,9 +162,9 @@ def _build_qcl_rows() -> list[list]:
 
         # World aggregate row (sum across countries) for aggregate-exclusion
         # screenshots - present but excluded by the app's default setting.
-        rng = np.random.default_rng(hash((item_code, "world")) % (2**32))
+        rng = np.random.default_rng(_stable_seed(item_code, "world"))
         world_area = sum(
-            _area_harvested_series(size_factor, len(YEARS), np.random.default_rng(hash((item_code, c)) % (2**32)))
+            _area_harvested_series(size_factor, len(YEARS), np.random.default_rng(_stable_seed(item_code, c)))
             for c, _, size_factor in COUNTRIES
         )
         for i, year in enumerate(YEARS):
@@ -180,7 +188,7 @@ def _build_tcl_rows() -> list[list]:
     item_code, (item_label, _) = "15", CROPS["15"]
 
     for area_code, area_label, size_factor in COUNTRIES:
-        rng = np.random.default_rng(hash(("trade", area_code)) % (2**32))
+        rng = np.random.default_rng(_stable_seed("trade", area_code))
         area_harvested = _area_harvested_series(size_factor, len(YEARS), rng)
         export_share = rng.uniform(0.05, 0.20)
         export_noise = rng.normal(loc=1.0, scale=0.15, size=len(YEARS))

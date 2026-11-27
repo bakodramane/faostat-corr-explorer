@@ -151,6 +151,8 @@ def test_robustness_note_other_readings():
     assert "flips" in robustness_note(table({"levels": 0.6, "logdiff": -0.4, "within_log": 0.1}))
     assert robustness_note(table({"levels": 0.9, "logdiff": 0.4, "within_log": 0.5})).startswith("Mixed")
     assert robustness_note(table({"levels": np.nan})).startswith("Too little")
+    artefact = robustness_note(table({"levels": 0.99, "logdiff": 0.02, "within_log": -0.001}))
+    assert "-0.00" not in artefact and "0.00 (within_log)" in artefact
 
 
 def test_transform_robustness_chart_highlights_active_setting():

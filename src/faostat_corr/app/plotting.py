@@ -287,6 +287,9 @@ def country_correlation_histogram(
     if median_r is not None and np.isfinite(median_r):
         rules.append({"value": float(median_r), "label": f"Median country r = {median_r:.2f}", "kind": "median"})
     rule_df = pd.DataFrame(rules)
+    # Pooled and median labels sit on separate rows so they never overprint
+    # when the two values are close.
+    rule_df["label_y"] = rule_df["kind"].map({"zero": 0, "pooled": 8, "median": 24})
     rule_layer = (
         alt.Chart(rule_df)
         .mark_rule()
@@ -308,10 +311,23 @@ def country_correlation_histogram(
             tooltip=[alt.Tooltip("label:N", title="Marker")],
         )
     )
-    labels = (
-        alt.Chart(rule_df[rule_df["kind"] != "zero"])
-        .mark_text(align="left", dx=4, dy=-6, fontSize=11, color="#1C2430")
-        .encode(x="value:Q", y=alt.value(8), text="label:N")
+    # Each label points away from the other marker, so neither line runs
+    # through the other's text.
+    pooled_value = rule_df.loc[rule_df["kind"] == "pooled", "value"]
+    median_value = rule_df.loc[rule_df["kind"] == "median", "value"]
+    pooled_left = (
+        not pooled_value.empty and not median_value.empty and pooled_value.iloc[0] < median_value.iloc[0]
+    )
+    labels = alt.layer(
+        *[
+            alt.Chart(rule_df[rule_df["kind"] == kind])
+            .mark_text(align=align, dx=dx, fontSize=11, color="#1C2430")
+            .encode(x="value:Q", y=alt.Y("label_y:Q", scale=None, axis=None), text="label:N")
+            for kind, align, dx in (
+                ("pooled", "right" if pooled_left else "left", -4 if pooled_left else 4),
+                ("median", "left" if pooled_left else "right", 4 if pooled_left else -4),
+            )
+        ]
     )
     return alt.layer(bars, rule_layer, labels).properties(height=260)
 
@@ -674,7 +690,9 @@ def transform_robustness_chart(table: pd.DataFrame, active_transform: str, activ
         )
     )
     zero = alt.Chart(pd.DataFrame({"x": [0.0]})).mark_rule(color=REFERENCE_COLOUR).encode(x="x:Q")
-    return alt.layer(bars, zero).properties(height=max(180, 26 * len(frame)))
+    # A fixed step per bar, so every label gets its own row however Vega
+    # sizes the surrounding plot.
+    return alt.layer(bars, zero).properties(height=alt.Step(24))
 
 
 def backtest_comparison_chart(table: pd.DataFrame) -> alt.LayerChart:
@@ -717,4 +735,4 @@ def backtest_comparison_chart(table: pd.DataFrame) -> alt.LayerChart:
             .mark_rule(color="#D62728", strokeDash=[6, 3], strokeWidth=2)
             .encode(x="mdape:Q", tooltip=[alt.Tooltip("label:N", title="Reference")])
         )
-    return alt.layer(*layers).properties(height=max(120, 34 * len(models)))
+    return alt.layer(*layers).properties(height=alt.Step(30))
