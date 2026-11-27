@@ -803,7 +803,9 @@ def render_pair_inspector(
         country_time_series_chart,
         country_time_series_frame,
         residual_highlighted_scatter,
+        transform_robustness_chart,
     )
+    from faostat_corr.app.rebuild import robustness_note
     from faostat_corr.engine.country_spread import MIN_COUNTRY_YEARS
 
     try:
@@ -861,8 +863,8 @@ def render_pair_inspector(
             + (f" · {extra_caption}" if extra_caption else "")
         )
 
-    scatter_tab, country_tab, review_tab = st.tabs(
-        ["Scatter & fit", "Country consistency & time series", "Residual review"]
+    scatter_tab, robustness_tab, country_tab, review_tab = st.tabs(
+        ["Scatter & fit", "Transform robustness", "Country consistency & time series", "Residual review"]
     )
     with scatter_tab:
         st.caption(
@@ -885,6 +887,30 @@ def render_pair_inspector(
             "Dashed line: pooled Theil-Sen robust fit. Red points: the largest standardised residuals "
             "(per-country robust fits), listed under Residual review. Shift + scroll to zoom, drag to pan, "
             "double-click to reset."
+        )
+
+    with robustness_tab:
+        robustness = cached_robustness(target, candidate, config)
+        st.markdown(f"**{robustness_note(robustness)}**")
+        chart_col, table_col = st.columns([3, 2])
+        chart_col.altair_chart(
+            transform_robustness_chart(robustness, config.transform, config.method),
+            width="stretch",
+            alt="This pair's correlation under each transform",
+        )
+        table_col.dataframe(
+            robustness,
+            hide_index=True,
+            column_config=column_config_for(
+                robustness.columns, {"method": ("text", "Method", "Pearson, or exact Spearman.")}
+            ),
+            alt="This pair's correlation under each transform",
+        )
+        st.caption(
+            "The same pair, same scope and winsorisation, under every transform (one data load). A "
+            "relationship that only exists in levels usually reflects shared trends or country size; one "
+            "that survives logdiff and within_log is more likely genuine co-movement."
+            + (f" The candidate is lagged by {config.lag} year(s) throughout." if config.lag else "")
         )
 
     with country_tab:
@@ -999,6 +1025,26 @@ def cached_pair_detail(target, candidate, config: PairConfig, area_labels: dict[
     return _cached("pair_detail", compute_pair_detail)(target, candidate, config, area_labels)
 
 
+def _robustness_uncached(target, candidate, config: PairConfig) -> pd.DataFrame:
+    from faostat_corr.app.rebuild import transform_robustness_table
+
+    return transform_robustness_table(
+        target,
+        candidate,
+        exclude_aggregates=config.exclude_aggregates,
+        winsorize=config.winsorize,
+        year_from=config.year_from,
+        year_to=config.year_to,
+        area_codes=list(config.area_codes) if config.area_codes else None,
+        flag_filter=config.flag_filter,
+        lag=config.lag,
+    )
+
+
+def cached_robustness(target, candidate, config: PairConfig) -> pd.DataFrame:
+    return _cached("robustness", _robustness_uncached)(target, candidate, config)
+
+
 def _load_area_labels_uncached(domains: tuple[str, ...]) -> dict[str, str]:
     from faostat_corr.app.rebuild import load_area_labels
 
@@ -1007,3 +1053,89 @@ def _load_area_labels_uncached(domains: tuple[str, ...]) -> dict[str, str]:
 
 def cached_area_labels(domains: tuple[str, ...]) -> dict[str, str]:
     return _cached("area_labels", _load_area_labels_uncached)(tuple(domains))
+
+
+# --- Post-ranking candidate filters (v0.9.0 milestone 3) ------------------------
+
+SIGN_OPTIONS = ("All", "Positive (+)", "Negative (−)")
+
+
+def filter_candidates(
+    ranked: pd.DataFrame,
+    *,
+    domains: list[str] | None = None,
+    search: str = "",
+    sign: str = "All",
+    significant_only: bool = False,
+    min_gap_fill: float | None = None,
+    min_official: float | None = None,
+) -> pd.DataFrame:
+    """The Explorer's ranked list narrowed after ranking, in its existing
+    order: candidate domain (from `variable_id`), a case-insensitive
+    substring of `label`, the sign of r, the Benjamini-Hochberg flag, and
+    minimum gap-fill and official shares (a NaN share fails a minimum).
+    The index is reset so a table row position maps straight back to a
+    row here."""
+    keep = pd.Series(True, index=ranked.index)
+    if domains is not None:
+        keep &= ranked["variable_id"].map(lambda v: v[0] in set(domains))
+    needle = search.strip().lower()
+    if needle:
+        keep &= ranked["label"].str.lower().str.contains(needle, regex=False)
+    if sign == SIGN_OPTIONS[1]:
+        keep &= ranked["r"] > 0
+    elif sign == SIGN_OPTIONS[2]:
+        keep &= ranked["r"] < 0
+    if significant_only:
+        keep &= ranked["bh_significant"].fillna(False).astype(bool)
+    if min_gap_fill:
+        keep &= ranked["gap_fill_share"].fillna(-1) >= min_gap_fill
+    if min_official:
+        keep &= ranked["official_share"].fillna(-1) >= min_official
+    return ranked.loc[keep].reset_index(drop=True)
+
+
+def active_filter_summary(**filters) -> dict[str, str]:
+    """Non-default candidate filters, for the export's About sheet."""
+    out = {}
+    if filters.get("domains") is not None:
+        out["candidate domains"] = ", ".join(filters["domains"])
+    if filters.get("search"):
+        out["candidate search"] = filters["search"]
+    if filters.get("sign", "All") != "All":
+        out["sign"] = filters["sign"]
+    if filters.get("significant_only"):
+        out["FDR < 5% only"] = "yes"
+    if filters.get("min_gap_fill"):
+        out["min gap fill"] = f"{filters['min_gap_fill']:.0%}"
+    if filters.get("min_official"):
+        out["min official share"] = f"{filters['min_official']:.0%}"
+    return out
+
+
+# --- Cache status (v0.9.0 milestone 3) -------------------------------------------
+
+
+def domain_has_flags(domain_code: str) -> bool:
+    """Whether a domain's cached raw parquet has a "Flag" column, read from
+    the file's schema only (no data is loaded). False if the file is
+    missing."""
+    import pyarrow.parquet as pq
+
+    from faostat_corr.storage.cache import raw_path
+
+    path = raw_path(domain_code)
+    if not path.exists():
+        return False
+    return "Flag" in pq.read_schema(path).names
+
+
+def cache_status_table(domains: list[str], *, now: datetime | None = None) -> pd.DataFrame:
+    """domain_freshness_table plus whether each domain's cache carries
+    observation flags and an area registry (needed to exclude aggregates)."""
+    from faostat_corr.storage.cache import area_registry_path
+
+    table = domain_freshness_table(domains, now=now)
+    table["Flags"] = [domain_has_flags(d) for d in domains]
+    table["Area registry"] = [area_registry_path(d).exists() for d in domains]
+    return table

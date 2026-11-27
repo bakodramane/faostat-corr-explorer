@@ -60,7 +60,8 @@ def _list_configs() -> pd.DataFrame:
 
 @st.cache_data(show_spinner="Querying the correlation store...")
 def _query_leaderboard(
-    domain_a, domain_b, config_hash, min_overlap, sort_by, limit, hide_mechanical, deduplicate=True
+    domain_a, domain_b, config_hash, min_overlap, sort_by, limit, hide_mechanical, deduplicate=True,
+    cross_domain_only=False, sign="all",
 ):
     conn = _store()
     return leaderboard(
@@ -73,6 +74,8 @@ def _query_leaderboard(
         limit=limit,
         hide_mechanical=hide_mechanical,
         deduplicate=deduplicate,
+        cross_domain_only=cross_domain_only,
+        sign=sign,
     )
 
 
@@ -222,6 +225,14 @@ deduplicate = st.sidebar.checkbox(
     "that is in both variables' top-K is stored twice, once from each side. "
     "Ticked, each pair is listed once and the row limit counts distinct pairs.",
 )
+cross_domain_only = st.sidebar.checkbox(
+    "Cross-domain pairs only", value=False,
+    help="Keep only pairs whose two variables come from different domains.",
+)
+sign_choice = st.sidebar.segmented_control(
+    "Sign of r", ["All", "Positive (+)", "Negative (−)"], default="All",
+) or "All"
+sign = {"All": "all", "Positive (+)": "positive", "Negative (−)": "negative"}[sign_choice]
 
 
 def _none_if_any(value: str) -> str | None:
@@ -237,6 +248,8 @@ board = _query_leaderboard(
     int(limit),
     hide_mechanical,
     deduplicate,
+    cross_domain_only,
+    sign,
 ).copy()
 
 if board.empty:
@@ -253,6 +266,21 @@ board["label_a"] = [
 board["label_b"] = [
     _label_lookup(d).get(v, v) for d, v in zip(board["domain_b"], board["var_b"])
 ]
+search = st.text_input(
+    "Variable search", placeholder="e.g. wheat",
+    help="Keeps pairs where either variable's label contains this text. Searches the rows loaded "
+    "under 'Rows to show'.",
+)
+if search.strip():
+    needle = search.strip().lower()
+    board = board[
+        board["label_a"].str.lower().str.contains(needle, regex=False)
+        | board["label_b"].str.lower().str.contains(needle, regex=False)
+    ].reset_index(drop=True)
+    if board.empty:
+        st.info(f"No loaded pair has a variable matching {search.strip()!r}. Raise 'Rows to show' or clear the search.")
+        st.stop()
+
 board = pd.concat(
     [
         board,
@@ -269,6 +297,9 @@ st.caption(
 )
 with st.expander("Configuration details"):
     st.table(pd.Series(config_summary(active_config), name="Value").rename_axis("Setting"))
+    st.caption(
+        f"The store holds {len(configs)} configuration(s), {int(configs['rows'].sum()):,} rows in total."
+    )
 built_at = active_config.get("built_at")
 if not pd.isna(built_at):
     st.caption(f"Built **{format_utc_timestamp(built_at)}**.")
@@ -349,6 +380,9 @@ config = {
     "sort_by": sort_by,
     "hide_mechanical filter": hide_mechanical,
     "hide mirrored duplicate pairs": deduplicate,
+    "cross-domain pairs only": cross_domain_only,
+    "sign filter": sign,
+    "variable search": search.strip() or "(none)",
     "rows in this export": len(export_df),
 }
 column_notes = {

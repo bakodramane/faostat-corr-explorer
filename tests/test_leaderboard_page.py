@@ -416,3 +416,44 @@ def test_leaderboard_pair_inspector_refuses_to_plot_a_stale_row(monkeypatch, tmp
     assert not at.exception
     assert "Mismatch between the stored value" in " ".join(e.value for e in at.error)
     assert not any(m.label == "Correlation (r)" for m in at.metric)
+
+
+def test_leaderboard_cross_domain_sign_and_search_filters(monkeypatch, tmp_path):
+    _patch_data_dir(monkeypatch, tmp_path)
+    _patch_correlation_store(monkeypatch, tmp_path)
+    save_raw("QCL", _qcl_raw(), source="api")
+    save_area_registry("QCL", build_area_registry(_area_codes()))
+    save_raw("RL", _rl_raw(), source="api")
+    save_area_registry("RL", build_area_registry(_area_codes()))
+    block = pd.DataFrame(
+        {
+            "var_a": [("QCL", "5510", "15"), ("QCL", "5510", "15")],
+            "var_b": [("RL", "5110", "15"), ("QCL", "5312", "15")],
+            "r": [0.8, -0.7],
+            "n": [40, 40],
+            "relationship": ["none", "none"],
+        }
+    )
+    write_topk_block(
+        correlation_store_module.open_store(), block, method="pearson", transform="growth",
+        config_hash="filterhash", exclude_aggregates=True, min_variable_coverage=0.0,
+    )
+    at = AppTest.from_file(str(LEADERBOARD_PATH), default_timeout=30)
+    at.run()
+    assert len(at.dataframe[0].value) == 2
+
+    cross = next(cb for cb in at.sidebar.checkbox if cb.label == "Cross-domain pairs only")
+    cross.set_value(True).run(timeout=30)
+    assert list(at.dataframe[0].value["domain_b"]) == ["RL"]
+    cross.set_value(False).run(timeout=30)
+
+    sign = next(sc for sc in at.get("segmented_control") if sc.label == "Sign of r")
+    sign.set_value("Negative (−)").run(timeout=30)
+    assert (at.dataframe[0].value["r"] < 0).all() and len(at.dataframe[0].value) == 1
+    sign.set_value("All").run(timeout=30)
+
+    search = next(ti for ti in at.text_input if ti.label == "Variable search")
+    search.input("area harvested").run(timeout=30)
+    assert not at.exception
+    board = at.dataframe[0].value
+    assert len(board) == 1 and "Area harvested" in board.iloc[0]["label_b"]

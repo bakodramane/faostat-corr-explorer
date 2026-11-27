@@ -361,6 +361,9 @@ def correlates_of(
     return conn.execute(sql, params).fetchdf()
 
 
+LEADERBOARD_SIGNS = ("all", "positive", "negative")
+
+
 def leaderboard(
     conn: duckdb.DuckDBPyConnection,
     *,
@@ -375,6 +378,8 @@ def leaderboard(
     limit: int = 100,
     hide_mechanical: bool = False,
     deduplicate: bool = True,
+    cross_domain_only: bool = False,
+    sign: str = "all",
 ) -> pd.DataFrame:
     """Global leaderboard of stored correlate pairs, filtered by domain,
     transform, method, exclude_aggregates/config_hash, and min_overlap,
@@ -396,9 +401,21 @@ def leaderboard(
     and before ORDER BY/LIMIT, so `limit` counts distinct pairs, and a
     filter that already fixes the direction (domain_a="QCL",
     domain_b="TCL") is unaffected. The row kept is the one whose
-    (domain_a, var_a) sorts first. Pass False for the raw directed rows."""
+    (domain_a, var_a) sorts first. Pass False for the raw directed rows.
+
+    cross_domain_only (default False) keeps only pairs whose two variables
+    come from different domains; sign ("all", "positive" or "negative")
+    keeps only r > 0 or r < 0. Both are applied in SQL before LIMIT."""
+    if sign not in LEADERBOARD_SIGNS:
+        raise ValueError(f"Unknown sign {sign!r}; expected one of {LEADERBOARD_SIGNS}.")
     clauses = ["n >= ?"]
     params: list = [min_overlap]
+    if cross_domain_only:
+        clauses.append("domain_a <> domain_b")
+    if sign == "positive":
+        clauses.append("r > 0")
+    elif sign == "negative":
+        clauses.append("r < 0")
     for column, value in (
         ("domain_a", domain_a),
         ("domain_b", domain_b),

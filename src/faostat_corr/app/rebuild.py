@@ -326,3 +326,95 @@ def load_area_labels(domains: Sequence[str]) -> dict[str, str]:
                     dict(zip(registry["area_code"].astype(str), registry["area"].astype(str)))
                 )
     return labels
+
+
+ROBUSTNESS_TRANSFORMS = ("levels", "log", "logdiff", "growth", "diff", "within", "within_log")
+ROBUSTNESS_SPEARMAN = ("levels", "logdiff")
+
+
+def _pair_r_n(a: np.ndarray, b: np.ndarray) -> tuple[float, int]:
+    both = ~(np.isnan(a) | np.isnan(b))
+    n = int(both.sum())
+    if n < 2:
+        return float("nan"), n
+    x, y = a[both].astype(float), b[both].astype(float)
+    if x.std() == 0 or y.std() == 0:
+        return float("nan"), n
+    return float(np.corrcoef(x, y)[0, 1]), n
+
+
+def _ranks(values: np.ndarray) -> np.ndarray:
+    return pd.Series(values).rank(method="average").to_numpy()
+
+
+def transform_robustness_table(
+    variable_a: VariableId,
+    variable_b: VariableId,
+    *,
+    exclude_aggregates: bool,
+    winsorize: float = 0.0,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    area_codes: list[str] | None = None,
+    flag_filter: str = DEFAULT_FLAG_FILTER,
+    lag: int = 0,
+) -> pd.DataFrame:
+    """One pair's correlation under every transform - the README's
+    "consistency across transforms" check - from a single load of the
+    pair's raw rows and a single two-column wide matrix.
+
+    For each of ROBUSTNESS_TRANSFORMS: Pearson r and n after transform ->
+    winsorize (and the candidate lag, applied after the transform as
+    rebuild_pair_series does). For ROBUSTNESS_SPEARMAN transforms, also an
+    exact Spearman (ranked within the pair's own overlap). Returns columns
+    `transform`, `method`, `r`, `n` - the Pearson rows match
+    rebuild_pair_series(transform=..., method="pearson") exactly."""
+    raw = _load_pair_raw(
+        variable_a, variable_b, exclude_aggregates=exclude_aggregates,
+        year_from=year_from, year_to=year_to, area_codes=area_codes, flag_filter=flag_filter,
+    )
+    wide = build_wide_matrix(raw)
+    index_a = wide.variables.index(variable_a)
+    index_b = wide.variables.index(variable_b)
+    rows = []
+    for transform in ROBUSTNESS_TRANSFORMS:
+        transformed = transform_values(
+            wide.values, wide.observation_keys, transform=transform, method="pearson", winsorize=winsorize
+        )
+        if lag:
+            transformed = lag_candidates(transformed, wide.observation_keys, lag, target_index=index_a)
+        a, b = transformed[:, index_a], transformed[:, index_b]
+        r, n = _pair_r_n(a, b)
+        rows.append({"transform": transform, "method": "pearson", "r": r, "n": n})
+        if transform in ROBUSTNESS_SPEARMAN:
+            both = ~(np.isnan(a) | np.isnan(b))
+            spearman_r, _ = _pair_r_n(_ranks(a[both]), _ranks(b[both]))
+            rows.append({"transform": transform, "method": "spearman", "r": spearman_r, "n": int(both.sum())})
+    return pd.DataFrame(rows, columns=["transform", "method", "r", "n"])
+
+
+def robustness_note(table: pd.DataFrame) -> str:
+    """A plain-English reading of a transform_robustness_table:
+    - a likely trend or scale artefact when |r| >= 0.7 in levels but below
+      0.2 in both logdiff and within_log;
+    - a sign that flips between transforms with |r| >= 0.2;
+    - otherwise stable or mixed, by the spread of the Pearson |r|."""
+    pearson = table[table["method"] == "pearson"].set_index("transform")["r"]
+    finite = pearson.dropna()
+    if finite.empty:
+        return "Too little overlap to compare transforms."
+    levels = pearson.get("levels", np.nan)
+    logdiff = pearson.get("logdiff", np.nan)
+    within_log = pearson.get("within_log", np.nan)
+    if abs(levels) >= 0.7 and abs(logdiff) < 0.2 and abs(within_log) < 0.2:
+        return (
+            f"Likely a trend or scale artefact: r = {levels:.2f} in levels drops to {logdiff:.2f} (logdiff) "
+            f"and {within_log:.2f} (within_log) once shared trends and country size are removed."
+        )
+    strong = finite[finite.abs() >= 0.2]
+    if (strong > 0).any() and (strong < 0).any():
+        return "The sign of r flips between transforms - read this pair with care."
+    spread = float(finite.abs().max() - finite.abs().min())
+    if spread <= 0.15:
+        return f"Consistent across transforms (|r| varies by {spread:.2f}) - a robust relationship."
+    return f"Mixed: |r| varies by {spread:.2f} across transforms; check which components drive it."

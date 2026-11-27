@@ -2,8 +2,8 @@
 
 Tracks the work set out in `IMPROVEMENT_PROMPT.md`, as scoped with the maintainer.
 
-- **Branches:** Milestone 1 on `feat/v0.9-overhaul` from `main` @ `df54707` (merged as PR #7, `68c91ad`); Milestone 2 on `feat/v0.9-ui` from `main` @ `68c91ad54290569d6ebed20e1f9a0c99d7e1664e`
-- **Agreed scope:** Milestone 1 (correctness and performance) and Milestone 2 (UI/UX). Milestone 3 (analytics) will be decided after review. §3.4 deep linking is deferred.
+- **Branches:** Milestone 1 on `feat/v0.9-overhaul` (merged as PR #7, `68c91ad`); Milestone 2 on `feat/v0.9-ui` (merged as PR #8, `05ac9f2`); Milestone 3 on `feat/v0.9-analytics` from `main` @ `05ac9f293a3be1c48497b267c1d04756dc840eb1`
+- **Agreed scope:** Milestones 1 to 3. §3.4 deep linking is deferred.
 - **Decisions:** raise `streamlit` to `>=1.52` so downloads can pass a callable `data=` (lazy export). Keep the residual `flag` column next to the new `severity` column for compatibility.
 
 ## Milestone status
@@ -21,14 +21,20 @@ Tracks the work set out in `IMPROVEMENT_PROMPT.md`, as scoped with the maintaine
 | 2.3 Formatted tables | done | `column_config_for` on every table; Explorer presets; Leaderboard hides constant columns |
 | 2.4 Explorer flow and Pair Inspector | done | Inspector under the table; KPI strip and three tabs; reused on Leaderboard (with the provenance check) and Heatmap. The Transform Robustness tab is part of §3.1 (Milestone 3) |
 | 2.5 Charts | done | Scatter, histogram, time series (indexed and raw with gap shading), heatmap labels, grey cells, annotations and clustering |
-| Milestone 3 (analytics) | pending | To be decided after review |
+| 3.1 Transform robustness | done | `transform_robustness_table` (single load), `robustness_note`, chart and table in a new inspector tab |
+| 3.2 Post-ranking filters | done | Explorer `filter_candidates` (domain, search, sign, FDR, gap fill, official) with count badge and filtered export; Leaderboard `cross_domain_only`/`sign` in SQL plus label search |
+| 3.3 Heatmap picker and inspector | done | Delivered in Milestone 2 (item search, hand-picked variables, mechanical toggle, clustering, click-to-inspect) |
+| 3.5 Methodology guide and cache status | done | "How to interpret" popover (Milestone 2); sidebar Cache status with `domain_has_flags` (schema only); store configuration count on the Leaderboard |
+| 3.6 Backtest chart and export | done | `backtest_comparison_chart` (MdAPE vs best baseline, coverage labels); CSV/Excel export with target, scheme, seed, lag and scope |
 | 3.4 Deep linking | deferred | Agreed with the maintainer |
 
 ## Validation log
 
 - Baseline: 341 passed; `ruff check .` clean.
 - After Milestone 1: 377 passed.
-- After Milestone 2: see the commit message and PR.
+- After Milestone 2: 394 passed.
+- After Milestone 3: see the commit message and PR.
+- Visual check (Milestone 3): filter bar, Transform robustness tab and backtest chart viewed in the built-in browser against the demo cache. Fix from that pass: bar-chart axes now show every label.
 - Visual check (Milestone 2): all three pages viewed in the built-in browser at 1366 px against the demo cache. Fixes from that pass: Shift + scroll zoom (plain scrolling over the scatter was hijacking page scroll), smaller metric values so the CI fits, longer legend labels, shorter checkbox labels.
 - Smoke test: Home page loaded through the Streamlit agent API against the demo cache (`scripts/make_demo_data.py`) in a scratch data directory, with no warnings in the server log. The detail panel was exercised through AppTest with lag 0 and 2.
 

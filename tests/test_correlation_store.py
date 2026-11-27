@@ -572,3 +572,17 @@ def test_leaderboard_asymmetric_domain_filter_keeps_direction(tmp_path):
 def test_leaderboard_deduplicate_does_not_merge_across_configs(tmp_path):
     conn = _store_with_two_configs(tmp_path)
     assert len(leaderboard(conn)) == 2
+
+
+def test_leaderboard_cross_domain_only_and_sign_filters(tmp_path):
+    import pytest
+
+    conn = _mirrored_store(tmp_path)
+    cross = leaderboard(conn, cross_domain_only=True)
+    assert len(cross) == 1
+    assert (cross["domain_a"] != cross["domain_b"]).all()
+    assert (leaderboard(conn, sign="positive")["r"] > 0).all()
+    negative = leaderboard(conn, sign="negative")
+    assert len(negative) == 1 and (negative["r"] < 0).all()
+    with pytest.raises(ValueError):
+        leaderboard(conn, sign="up")
