@@ -628,6 +628,8 @@ def reset_page_state(prefix: str) -> None:
 
     for key in [k for k in st.session_state.keys() if str(k).startswith(f"{prefix}_")]:
         del st.session_state[key]
+    if prefix == "home" and "ranked_correlates" in st.session_state:
+        del st.session_state["ranked_correlates"]
 
 
 def render_reset_button(prefix: str) -> None:
@@ -816,6 +818,13 @@ def render_pair_inspector(
             "appears in aggregate areas, which are excluded), so it can't be inspected here."
         )
         return
+    except (FileNotFoundError, KeyError) as exc:
+        pair_domains = sorted({target[0], candidate[0]})
+        st.warning(
+            f"Couldn't load the cached data needed to inspect this pair: {exc}\n\n"
+            f"Rebuild the cache with `faostat-corr build --domain {' --domain '.join(pair_domains)}`."
+        )
+        return
     scatter, flagged = detail["scatter"], detail["flagged"]
     kpis = pair_kpis(scatter, detail["per_country_r"], detail["has_flags"])
 
@@ -958,12 +967,25 @@ def render_pair_inspector(
                 alt=f"Time series for {area_labels.get(area_choice, area_choice)}",
             )
             gap_years = int(frame["target_gap"].sum())
-            st.caption(
-                "Indexed: both series set to 100 at their first shared non-zero year. Raw levels: each "
-                "series on its own axis, over every year either reports"
-                + (f"; {gap_years} shaded year(s) where the target is missing but the candidate is present."
-                   if gap_years else ".")
-            )
+            if chart_mode == "indexed":
+                st.caption(
+                    "Indexed: both series set to 100 at their first shared non-zero year."
+                    + (
+                        f" Switch to Raw levels to see {gap_years} shaded year(s) where the target "
+                        "is missing but the candidate is present."
+                        if gap_years
+                        else ""
+                    )
+                )
+            else:
+                st.caption(
+                    "Raw levels: each series on its own axis, over every year either reports"
+                    + (
+                        f"; {gap_years} shaded year(s) where the target is missing but the candidate is present."
+                        if gap_years
+                        else "."
+                    )
+                )
 
     with review_tab:
         if flagged.empty:

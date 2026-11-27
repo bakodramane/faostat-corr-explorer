@@ -702,3 +702,36 @@ def test_home_page_backtest_chart_and_export(monkeypatch, tmp_path):
     assert backtest_about[-1]["seed"] == 0
     labels = [b.label for b in at.get("download_button")]
     assert labels.count("Download CSV") >= 2
+
+
+def test_home_page_syncs_candidate_domain_filter_when_scope_changes(monkeypatch, tmp_path):
+    """Adding a domain in the sidebar must not leave it silently hidden by a
+    stale `home_filter_domains` selection cached from the previous scope."""
+    _seed_qcl_and_rl(monkeypatch, tmp_path)
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+    # Switch off mechanical filter so RL's same-item Wheat variable is visible.
+    hide = next(cb for cb in at.sidebar.checkbox if "related by definition" in cb.label)
+    hide.set_value(False).run(timeout=30)
+
+    domain_ms = next(ms for ms in at.sidebar.multiselect if "Domains" in ms.label)
+    domain_ms.set_value(["QCL", "RL"]).run(timeout=30)
+    assert not at.exception
+    ranked = at.dataframe[0].value
+    assert ranked["label"].str.startswith("[RL]").any()
+
+
+def test_home_page_prunes_stale_backtest_candidate_on_target_change(monkeypatch, tmp_path):
+    """Selecting a candidate for backtest and then switching the target to
+    that same variable must prune the stale selection cleanly."""
+    _seed_qcl_only(monkeypatch, tmp_path)
+    at = AppTest.from_file(str(HOME_PATH), default_timeout=30)
+    at.run()
+    _select_target_containing(at, "Production - Wheat")
+    candidates = next(ms for ms in at.multiselect if "Candidates to test" in ms.label)
+    candidates.select(("QCL", "5510", "56")).run(timeout=30)
+    assert not at.exception
+
+    _select_target_containing(at, "Production - Maize")
+    assert not at.exception

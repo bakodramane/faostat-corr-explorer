@@ -331,3 +331,8 @@ def test_heatmap_page_row_selection_opens_pair_inspector(monkeypatch, tmp_path):
     assert not at.exception
     assert "Pair inspector" in [h.value for h in at.subheader]
     assert any(m.label == "Correlation (r)" for m in at.metric)
+
+    # An out-of-bounds selection index (e.g. after narrowing filters) must not crash.
+    at.session_state["heatmap_pairs"] = {"selection": {"rows": [999], "columns": [], "cells": []}}
+    at.run(timeout=30)
+    assert not at.exception

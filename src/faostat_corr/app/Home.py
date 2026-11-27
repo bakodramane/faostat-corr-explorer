@@ -497,11 +497,27 @@ if target is not None:
     # without recomputing it. `shown` is what the table, the selection and the
     # export all use, in the same order.
     candidate_domains = sorted({v[0] for v in ranked["variable_id"]})
+    filter_domains_key = f"{PAGE}_filter_domains"
+    filter_domains_opts_key = f"{PAGE}_filter_domains_options"
+    prev_domain_opts = st.session_state.get(filter_domains_opts_key)
+    if prev_domain_opts is not None and prev_domain_opts != candidate_domains:
+        # Scope changed (e.g. a domain was added or swapped in the sidebar):
+        # keep any user narrowing that still applies, include newly added
+        # domains when the user had everything selected, and drop removed ones
+        # so Streamlit never holds stale values outside `options`.
+        prev_selected = st.session_state.get(filter_domains_key, [])
+        if set(prev_selected) == set(prev_domain_opts):
+            st.session_state[filter_domains_key] = list(candidate_domains)
+        else:
+            added = [d for d in candidate_domains if d not in prev_domain_opts]
+            kept = [d for d in prev_selected if d in candidate_domains]
+            st.session_state[filter_domains_key] = kept + added or list(candidate_domains)
+    st.session_state[filter_domains_opts_key] = list(candidate_domains)
     with st.expander("Filter candidates", icon=":material/filter_list:", expanded=False):
         filter_row = st.columns([2, 2, 2], vertical_alignment="bottom")
         chosen_domains = filter_row[0].multiselect(
             "Candidate domains", candidate_domains, default=candidate_domains, format_func=domain_label,
-            key=f"{PAGE}_filter_domains",
+            key=filter_domains_key,
         )
         search = filter_row[1].text_input(
             "Candidate search", placeholder="e.g. fertilizer", key=f"{PAGE}_filter_search"
@@ -665,12 +681,18 @@ if target is not None:
         "holdout of the target's own observed cells? A screening aid, not a validation of any specific "
         "imputation pipeline."
     )
+    backtest_options = list(ranked["variable_id"])
+    backtest_key = f"{PAGE}_backtest_candidates"
+    if backtest_key in st.session_state:
+        valid_backtest = [v for v in st.session_state[backtest_key] if v in backtest_options]
+        if valid_backtest != st.session_state[backtest_key]:
+            st.session_state[backtest_key] = valid_backtest
     backtest_candidates = st.multiselect(
         "Candidates to test (up to 5)",
-        options=list(ranked["variable_id"]),
+        options=backtest_options,
         format_func=lambda v: labels_lookup.get(v, str(v)),
         max_selections=5,
-        key=f"{PAGE}_backtest_candidates",
+        key=backtest_key,
     )
     backtest_scheme = st.radio(
         "Holdout scheme",

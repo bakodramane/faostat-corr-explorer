@@ -288,8 +288,8 @@ def country_correlation_histogram(
         rules.append({"value": float(median_r), "label": f"Median country r = {median_r:.2f}", "kind": "median"})
     rule_df = pd.DataFrame(rules)
     # Pooled and median labels sit on separate rows so they never overprint
-    # when the two values are close.
-    rule_df["label_y"] = rule_df["kind"].map({"zero": 0, "pooled": 8, "median": 24})
+    # when the two values are close, and clamp inward near the [-1, 1] edges.
+    rule_df["label_y"] = rule_df["kind"].map({"zero": 0, "pooled": 14, "median": 30})
     rule_layer = (
         alt.Chart(rule_df)
         .mark_rule()
@@ -311,21 +311,34 @@ def country_correlation_histogram(
             tooltip=[alt.Tooltip("label:N", title="Marker")],
         )
     )
-    # Each label points away from the other marker, so neither line runs
-    # through the other's text.
+    # Each label points away from the other marker, and stays inside [-1, 1]
+    # when a marker sits close to either edge.
     pooled_value = rule_df.loc[rule_df["kind"] == "pooled", "value"]
     median_value = rule_df.loc[rule_df["kind"] == "median", "value"]
     pooled_left = (
         not pooled_value.empty and not median_value.empty and pooled_value.iloc[0] < median_value.iloc[0]
     )
+
+    def _marker_placement(kind: str, default_left: bool) -> tuple[str, int]:
+        vals = rule_df.loc[rule_df["kind"] == kind, "value"]
+        if not vals.empty:
+            v = float(vals.iloc[0])
+            if v > 0.65:
+                return "right", -4
+            if v < -0.65:
+                return "left", 4
+        return ("right", -4) if default_left else ("left", 4)
+
+    pooled_align, pooled_dx = _marker_placement("pooled", pooled_left)
+    median_align, median_dx = _marker_placement("median", not pooled_left)
     labels = alt.layer(
         *[
             alt.Chart(rule_df[rule_df["kind"] == kind])
             .mark_text(align=align, dx=dx, fontSize=11, color="#1C2430")
             .encode(x="value:Q", y=alt.Y("label_y:Q", scale=None, axis=None), text="label:N")
             for kind, align, dx in (
-                ("pooled", "right" if pooled_left else "left", -4 if pooled_left else 4),
-                ("median", "left" if pooled_left else "right", 4 if pooled_left else -4),
+                ("pooled", pooled_align, pooled_dx),
+                ("median", median_align, median_dx),
             )
         ]
     )
@@ -728,6 +741,7 @@ def backtest_comparison_chart(table: pd.DataFrame) -> alt.LayerChart:
     layers = [bars, labels]
     baselines = table[table["candidate"] == BASELINE_LABEL]
     best = baselines["mdape"].min(skipna=True) if not baselines.empty else np.nan
+    title = None
     if pd.notna(best):
         rule_df = pd.DataFrame({"mdape": [float(best)], "label": [f"Best baseline {best:.1f}%"]})
         layers.append(
@@ -735,4 +749,12 @@ def backtest_comparison_chart(table: pd.DataFrame) -> alt.LayerChart:
             .mark_rule(color="#D62728", strokeDash=[6, 3], strokeWidth=2)
             .encode(x="mdape:Q", tooltip=[alt.Tooltip("label:N", title="Reference")])
         )
-    return alt.layer(*layers).properties(height=alt.Step(30))
+        title = alt.TitleParams(
+            text=f"Red dashed line: best target-only baseline ({best:.1f}% MdAPE)",
+            color="#D62728",
+            fontSize=12,
+            fontWeight="normal",
+            anchor="start",
+        )
+    chart = alt.layer(*layers).properties(height=alt.Step(30), padding={"right": 75})
+    return chart.properties(title=title) if title is not None else chart

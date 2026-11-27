@@ -457,3 +457,25 @@ def test_leaderboard_cross_domain_sign_and_search_filters(monkeypatch, tmp_path)
     assert not at.exception
     board = at.dataframe[0].value
     assert len(board) == 1 and "Area harvested" in board.iloc[0]["label_b"]
+
+
+def test_leaderboard_guards_out_of_bounds_selection_and_missing_cache(monkeypatch, tmp_path):
+    """A stale row selection index after filtering must not raise IndexError,
+    and inspecting a row whose raw cache is absent must show a warning rather
+    than a FileNotFoundError traceback."""
+    _patch_data_dir(monkeypatch, tmp_path)
+    _patch_correlation_store(monkeypatch, tmp_path)
+    _store_pair(correlation_store_module.open_store(), 0.9, 40)
+
+    at = AppTest.from_file(str(LEADERBOARD_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+
+    # Out-of-bounds selection index (table has 1 row) should be ignored safely.
+    _select_board_row(at, row=5)
+    assert not at.exception
+
+    # Selecting row 0 with no raw parquet cache should warn cleanly, not crash.
+    _select_board_row(at, row=0)
+    assert not at.exception
+    assert any("faostat-corr build --domain QCL" in w.value for w in at.warning)

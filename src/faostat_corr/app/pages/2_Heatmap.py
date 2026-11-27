@@ -190,13 +190,18 @@ if item_search.strip():
     needle = item_search.strip().lower()
     candidate_variables = [v for v in candidate_variables if needle in str(item_lookup.get(v, "")).lower()]
 
+picked_key = f"{PAGE}_picked"
+if picked_key in st.session_state:
+    valid_picked = [v for v in st.session_state[picked_key] if v in candidate_variables]
+    if valid_picked != st.session_state[picked_key]:
+        st.session_state[picked_key] = valid_picked
 with st.expander("Pick variables by hand", icon=":material/checklist:"):
     picked = st.multiselect(
         f"Variables (up to {int(max_variables)}; empty = best-covered first)",
         candidate_variables,
         format_func=lambda v: labels_lookup.get(v, str(v)),
         max_selections=int(max_variables),
-        key=f"{PAGE}_picked",
+        key=picked_key,
     )
 
 if len(picked) >= 2:
@@ -283,9 +288,11 @@ if hide_mechanical:
     pairs_df = pairs_df[pairs_df["relationship"] == "none"]
 pairs_df = pairs_df.reset_index(drop=True)
 table_columns = ["label_a", "label_b", "r", "n", "relationship"]
+on_screen_columns = [c for c in table_columns if not (hide_mechanical and c == "relationship")]
 event = st.dataframe(
     pairs_df[table_columns],
     hide_index=True,
+    column_order=on_screen_columns,
     column_config=column_config_for(table_columns),
     on_select="rerun",
     selection_mode="single-row",
@@ -343,6 +350,8 @@ with st.container(horizontal=True, vertical_alignment="center"):
     render_export_buttons(export_df, about=about, prefix="heatmap_pairs")
 
 selected_rows = event.selection.rows if event is not None else []
+# A selection can outlive a filter change that shrinks `pairs_df`.
+selected_rows = [i for i in selected_rows if i < len(pairs_df)]
 if selected_rows:
     st.subheader("Pair inspector")
     pair = pairs_df.iloc[selected_rows[0]]

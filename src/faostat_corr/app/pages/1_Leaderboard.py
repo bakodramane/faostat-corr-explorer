@@ -229,8 +229,12 @@ cross_domain_only = st.sidebar.checkbox(
     "Cross-domain pairs only", value=False,
     help="Keep only pairs whose two variables come from different domains.",
 )
+_SIGN_DISPLAY = {"All": "All", "Positive (+)": "Pos (+)", "Negative (−)": "Neg (−)"}
 sign_choice = st.sidebar.segmented_control(
-    "Sign of r", ["All", "Positive (+)", "Negative (−)"], default="All",
+    "Sign of r",
+    ["All", "Positive (+)", "Negative (−)"],
+    default="All",
+    format_func=_SIGN_DISPLAY.__getitem__,
 ) or "All"
 sign = {"All": "all", "Positive (+)": "positive", "Negative (−)": "negative"}[sign_choice]
 
@@ -411,6 +415,8 @@ event = st.dataframe(
 )
 
 selected_rows = event.selection.rows if event is not None else []
+# A selection can outlive a filter or search change that shrinks `board`.
+selected_rows = [i for i in selected_rows if i < len(board)]
 st.subheader("Pair inspector")
 if not selected_rows:
     st.info(

@@ -27,15 +27,16 @@ from pptx.enum.text import PP_ALIGN  # noqa: E402
 from pptx.util import Emu, Inches, Pt  # noqa: E402
 
 OUT_PATH = REPO_ROOT / "docs" / "FAOSTAT_Correlation_Explorer_Presentation.pptx"
-TOOL_VERSION = "0.6.0"
+TOOL_VERSION = "0.9.0"
 
 # Neutral, one-accent palette (no corporate template) - a dark slate for
-# text, a single blue accent for emphasis and diagrams, light grey for
-# secondary panels. Chosen for legibility (body text >= 18pt everywhere)
-# rather than brand identity, per the brief's own instruction not to use
-# FAO's own visual identity here.
-INK = RGBColor(0x22, 0x28, 0x33)
-ACCENT = RGBColor(0x1F, 0x6F, 0xEB)
+# text, a single blue accent for emphasis and diagrams (matching the
+# dashboard theme in .streamlit/config.toml), light grey for secondary
+# panels. Chosen for legibility (body text >= 18pt everywhere) rather than
+# brand identity, per the brief's own instruction not to use FAO's own
+# visual identity here.
+INK = RGBColor(0x1C, 0x24, 0x30)
+ACCENT = RGBColor(0x0B, 0x5C, 0xAD)
 ACCENT_LIGHT = RGBColor(0xDC, 0xEA, 0xFD)
 GREY = RGBColor(0x5B, 0x63, 0x70)
 WHITE = RGBColor(0xFF, 0xFF, 0xFF)
@@ -384,19 +385,19 @@ def slide_relationships(prs):
 
 def slide_reading_a_coefficient(prs):
     slide = blank_slide(prs)
-    add_title(slide, "Reading a coefficient", "n, countries and years, confidence interval, spread")
+    add_title(slide, "Reading a coefficient", "Coverage, transform robustness, confidence interval, country spread")
     add_bullets(
         slide,
         [
-            "n: shared cells. n_areas / n_years: distinct countries/years - more conservative, since FAOSTAT cells cluster by country.",
-            "A 95% confidence interval for r (Fisher z-transform, using n_areas as the effective sample size).",
-            "A false-discovery-rate flag across the candidates currently shown - a screening aid across many comparisons, not proof.",
-            "Per-country spread: the median and interquartile range of the correlation computed separately within each country - a pooled r can hide real inconsistency.",
+            "n: shared cells. Countries / Years: distinct countries and years - more conservative, since FAOSTAT cells cluster by country.",
+            "Transform robustness tab: compares the same pair under every transform (plus exact Spearman) in one click and flags trend or scale artefacts.",
+            "95% confidence interval (Fisher z, using n_eff = countries) and a 5% FDR screening flag across the candidates shown.",
+            "Per-country spread: median r, IQR, and share of countries sharing the pooled sign - exposing heterogeneity behind a pooled r.",
         ],
-        size=21,
+        size=20,
     )
     add_footer(slide, "FAOSTAT Correlation Explorer")
-    add_notes(slide, "This slide is the statistical core of 'don't just look at r'. If time is short, this and the flags slide are the two to protect.")
+    add_notes(slide, "This slide is the statistical core of 'don't just look at r'. Point out the Transform robustness tab added in v0.9.0: one click checks whether a strong levels correlation survives logdiff and within_log. If time is short, this and the flags slide are the two to protect.")
     return slide
 
 
@@ -423,16 +424,16 @@ def slide_backtest(prs):
     add_bullets(
         slide,
         [
-            "Holds out either a random 10% of the target's cells, or each country's own most recent 3 years.",
-            "Two models: a per-country ratio model, and a per-country log-linear model - each with a pooled fallback for thin countries.",
-            "Compared against carry-forward, linear interpolation, and a per-country trend baseline.",
-            "Metrics: MAE, median absolute percentage error, and coverage (share of held-out cells the method could predict at all).",
+            "Holds out either a random 10% of the target's cells, or each country's own most recent 3 years (respecting any active candidate lag).",
+            "Two models: per-country ratio and per-country log-linear - each with a pooled fallback for thin countries.",
+            "Compared once against target-only baselines (carry-forward, linear interpolation, per-country trend), with an MdAPE bar chart and margin over the best baseline.",
+            "Metrics: MAE, median absolute percentage error (MdAPE), and coverage - downloadable as CSV or Excel with full provenance.",
             "A transparent benchmark for imputation usability - explicitly not FAO's production imputation methodology.",
         ],
         size=20,
     )
     add_footer(slide, "FAOSTAT Correlation Explorer")
-    add_notes(slide, "If the audience asks 'is this how FAO actually imputes', the answer is no - say so directly, as the last bullet states.")
+    add_notes(slide, "If the audience asks 'is this how FAO actually imputes', the answer is no - say so directly, as the last bullet states. Mention that v0.9.0 shows baselines once, plots each model's MdAPE against the best baseline, and exports the benchmark table.")
     return slide
 
 
@@ -443,13 +444,14 @@ def slide_residuals(prs):
         slide,
         [
             "A robust (Theil-Sen) fit of the selected pair - resistant to being dragged off by the very outliers it needs to flag.",
-            "The 25 country-years with the largest standardised residual are highlighted on the scatter and downloadable as a CSV.",
-            "A screening aid for a data-quality review - unit errors, duplicated rows, and genuine one-off events all produce a large residual; only inspection tells them apart.",
+            "The 25 country-years with the largest standardised residual are highlighted in red on the scatter (with the pooled robust line) and listed in the Residual review tab.",
+            "The table and data-review CSV show country names, raw and transformed values, outlier severity, and both variables' FAOSTAT observation flags.",
+            "A screening aid for data-quality review - unit errors, duplicated rows, and genuine one-off events all produce large residuals; only inspection tells them apart.",
         ],
-        size=22,
+        size=20,
     )
     add_footer(slide, "FAOSTAT Correlation Explorer")
-    add_notes(slide, "Good moment to mention this doubles as a submission-review tool, not just a correlation feature - see use case 3 coming up.")
+    add_notes(slide, "Good moment to mention this doubles as a submission-review tool, not just a correlation feature - see use case 3 coming up. Highlight that v0.9.0 shows country names and both variables' FAOSTAT flags right in the review table.")
     return slide
 
 
@@ -532,13 +534,13 @@ def slide_demo_script_appendix(prs):
     add_bullets(
         slide,
         [
-            "1. Open the Explorer. Select domain QCL, target = Wheat production. [Fallback: slide 16 screenshot.]",
-            "2. Point at the ranked list: highlight r, n, n_areas, official_share for the top candidate. [Fallback: slide 16, right-hand columns.]",
-            "3. Select the top candidate's row to open the detail panel; point at the scatter and the highlighted residual points. [Fallback: slide 17 screenshot.]",
-            "4. Scroll to \"Test as a predictor\"; run the backtest for that candidate and read the MAE/MdAPE against carry-forward. [Fallback: describe the metrics verbally from slide 11.]",
-            "5. Switch to the Leaderboard page; filter to one build configuration and open the About sheet in an exported file to show full provenance. [Fallback: slide 18 screenshot.]",
+            "1. Open the Explorer. Select domain QCL, target = Production - Wheat (t); note the scope KPI strip and Imputation focus table view. [Fallback: slide 16 screenshot.]",
+            "2. Open 'Filter candidates' to show post-ranking filters (domain, search, sign, FDR, gap fill, official share). [Fallback: slide 16.]",
+            "3. Click a candidate row to open the Pair Inspector directly beneath the table: inspect Scatter & fit, Transform robustness, Country consistency & time series (Raw levels gap shading), and Residual review. [Fallback: slide 17 screenshot.]",
+            "4. Scroll to \"Test as a predictor\"; select top candidates and compare their MdAPE bars against the red dashed best-baseline line. [Fallback: describe metrics from slide 11.]",
+            "5. Switch to the Leaderboard page (deduplicated pairs, compact config label, sign & cross-domain filters), select a row to verify its rebuilt Pair Inspector, and show the Excel About sheet. [Fallback: slide 18 screenshot.]",
         ],
-        size=18,
+        size=17,
     )
     add_footer(slide, "FAOSTAT Correlation Explorer")
     add_notes(
@@ -581,8 +583,8 @@ def build() -> None:
     slide_use_case(
         prs, 2, "Nowcasting the latest year",
         [
-            "Set a candidate lag (1-3 years) in the Explorer sidebar.",
-            "Identify candidates whose lagged value correlates well with the target.",
+            "Set a candidate lag (1-3 years) under Advanced parameters in the Explorer sidebar.",
+            "Lag applies end to end: ranking, gap coverage (t - lag covers a gap at t), official share, country spread, Pair Inspector, and backtest.",
             "Check the backtest under the last_years holdout scheme, which mirrors nowcasting directly.",
         ],
         "Useful for anyone needing this year's figure before the target series itself is reported.",
@@ -591,8 +593,8 @@ def build() -> None:
         prs, 3, "Reviewing a data submission",
         [
             "Select the new submission as the target against a closely related, already-validated variable.",
-            "Open the residual-highlighted scatter for that pair.",
-            "Export and check each flagged country-year against the submission.",
+            "Open the Pair Inspector's Scatter & fit and Residual review tabs for that pair.",
+            "Export the flagged country-years (with country names, raw levels, and FAOSTAT flags) and check each against the submission.",
         ],
         "Frame this as a data-quality use case distinct from imputation - the same feature, a different purpose.",
     )
@@ -600,29 +602,29 @@ def build() -> None:
         prs, 1, "explorer",
         "home_explorer_ranked.png",
         [
-            "Sidebar: scope and flag filter",
-            "official_share column",
-            "Overlap diagnostics (n_areas/n_years/CI)",
+            "Scope KPI bar & freshness popover",
+            "Filter candidates & Table view presets",
+            "Gap fill %, Imputation score & Official %",
         ],
-        "Use this screenshot if the live demo (slide 16's step 1-2) isn't available.",
+        "Use this screenshot if the live demo (steps 1-2) isn't available.",
     )
     slide_demo(
-        prs, 2, "detail panel and backtest",
+        prs, 2, "pair inspector",
         "home_detail_scatter.png",
         [
-            "Scatter with residual highlighting",
-            "Country-level time series",
-            "\"Test as a predictor\" backtest",
+            "KPI strip: r, n, 95% CI, official share, country spread",
+            "Scatter with pooled Theil-Sen line & red outliers",
+            "Tabs: Transform robustness, Country consistency, Residual review",
         ],
-        "Fallback for live-demo steps 3-4.",
+        "Fallback for live-demo step 3. Remind the room that Transform robustness, Country consistency & time series (with raw-level gap shading), and Residual review sit right beside Scatter & fit.",
     )
     slide_demo(
-        prs, 3, "leaderboard and export",
+        prs, 3, "leaderboard & inspector",
         "leaderboard_overview.png",
         [
-            "One build configuration at a time",
-            "Selected pair's scatter, rebuilt from stored settings",
-            "About sheet on export",
+            "One build config, mirrored pairs deduplicated",
+            "Cross-domain, sign & variable search filters",
+            "Shared Pair Inspector, verified against stored r & n",
         ],
         "Fallback for live-demo step 5.",
     )

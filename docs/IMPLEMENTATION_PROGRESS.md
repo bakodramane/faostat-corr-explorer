@@ -2,7 +2,7 @@
 
 Tracks the work set out in `IMPROVEMENT_PROMPT.md`, as scoped with the maintainer.
 
-- **Branches:** Milestone 1 on `feat/v0.9-overhaul` (merged as PR #7, `68c91ad`); Milestone 2 on `feat/v0.9-ui` (merged as PR #8, `05ac9f2`); Milestone 3 on `feat/v0.9-analytics` from `main` @ `05ac9f293a3be1c48497b267c1d04756dc840eb1`
+- **Branches:** Milestone 1 on `feat/v0.9-overhaul` (PR #7, `68c91ad`); Milestone 2 on `feat/v0.9-ui` (PR #8, `05ac9f2`); Milestone 3 on `feat/v0.9-analytics` (PR #9, `54c54de`); User Guide & figures on `docs/v0.9-figures` (PR #10, `dae9f90`).
 - **Agreed scope:** Milestones 1 to 3. §3.4 deep linking is deferred.
 - **Decisions:** raise `streamlit` to `>=1.52` so downloads can pass a callable `data=` (lazy export). Keep the residual `flag` column next to the new `severity` column for compatibility.
 
@@ -33,7 +33,8 @@ Tracks the work set out in `IMPROVEMENT_PROMPT.md`, as scoped with the maintaine
 - Baseline: 341 passed; `ruff check .` clean.
 - After Milestone 1: 377 passed.
 - After Milestone 2: 394 passed.
-- After Milestone 3: see the commit message and PR.
+- After Milestone 3: 409 passed.
+- Post-merge review & hardening pass: fixed stale selection bounds on Leaderboard/Heatmap, synced dynamic multiselect session state (`home_filter_domains`, `home_backtest_candidates`, `heatmap_picked`), guarded missing-cache/flag exceptions in `render_pair_inspector`, guarded single-transform `robustness_note`, improved backtest baseline label & histogram edge clamping, kept Leaderboard `Sign of r` on one line, and synced `README.md` to v0.9.0 (412 passed).
 - Visual check (Milestone 3): filter bar, Transform robustness tab and backtest chart viewed in the built-in browser against the demo cache. Fix from that pass: bar-chart axes now show every label.
 - Visual check (Milestone 2): all three pages viewed in the built-in browser at 1366 px against the demo cache. Fixes from that pass: Shift + scroll zoom (plain scrolling over the scatter was hijacking page scroll), smaller metric values so the CI fits, longer legend labels, shorter checkbox labels.
 - Smoke test: Home page loaded through the Streamlit agent API against the demo cache (`scripts/make_demo_data.py`) in a scratch data directory, with no warnings in the server log. The detail panel was exercised through AppTest with lag 0 and 2.

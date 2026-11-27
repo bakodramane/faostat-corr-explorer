@@ -340,7 +340,10 @@ def _pair_r_n(a: np.ndarray, b: np.ndarray) -> tuple[float, int]:
     x, y = a[both].astype(float), b[both].astype(float)
     if x.std() == 0 or y.std() == 0:
         return float("nan"), n
-    return float(np.corrcoef(x, y)[0, 1]), n
+    r = float(np.corrcoef(x, y)[0, 1])
+    if abs(r) < 1e-12:
+        r = 0.0
+    return r, n
 
 
 def _ranks(values: np.ndarray) -> np.ndarray:
@@ -407,7 +410,7 @@ def robustness_note(table: pd.DataFrame) -> str:
     - otherwise stable or mixed, by the spread of the Pearson |r|."""
     pearson = table[table["method"] == "pearson"].set_index("transform")["r"]
     finite = pearson.dropna()
-    if finite.empty:
+    if len(finite) < 2:
         return "Too little overlap to compare transforms."
     levels = pearson.get("levels", np.nan)
     logdiff = pearson.get("logdiff", np.nan)
