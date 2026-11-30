@@ -143,7 +143,7 @@ Run all commands through the virtual environment's interpreter. On Windows, `.ve
 .venv\Scripts\python.exe -m faostat_corr.cli build --domain WCAD
 ```
 
-Pass `--domain` more than once for a multi-domain build; it defaults to `WCAD` (World Census of Agriculture) when omitted, as does every other command's `--domain`. The `--source` option accepts `auto` (item-chunked API with a bulk fallback after repeated transient failures, the default), `api` (item-chunked only, no fallback), and `bulk` (bulk download only, which needs no credentials).
+Pass `--domain` more than once for a multi-domain build. `build`, `refresh` and `correlate` default to `WCAD` (World Census of Agriculture) when the option is omitted. `--source` accepts `auto` (item-chunked API with a bulk fallback after repeated transient failures, the default), `api` (item-chunked API only), and `bulk` (public bulk download for raw data). Every source uses the authenticated API to build the area registry required by the default aggregate filter.
 
 **Build the correlation store** for one or more cached domains:
 
@@ -152,6 +152,8 @@ Pass `--domain` more than once for a multi-domain build; it defaults to `WCAD` (
 ```
 
 `correlate` defaults to the `logdiff` transform, the `pearson` method, and a winsorisation limit of `0.01` (`--winsorize 0` disables it), and excludes aggregate areas unless `--include-aggregates` is passed. `--mechanical exclude` (the default) drops a pair related by definition from top-K entirely, so an informative pair can take its slot instead; `--mechanical tag` keeps such a pair, ranked as normal, with its class recorded in the store. `--year-from`/`--year-to` and `--areas-file PATH` (a CSV of area codes) narrow the (area, year) grid before anything else; `--area-group-file PATH --area-group NAME_OR_CODE` is the alternative to `--areas-file` for scoping to a named region, income group, or other FAO-defined group — it resolves the group to its member area codes from a FAOSTAT Country-Group CSV ("Country Group Code"/"Country Group"/"Country Code" columns) and is mutually exclusive with `--areas-file`. `--flag-filter {all,exclude_estimated,official_only}` (default `all`) narrows it further by FAOSTAT's own observation flag, to check whether a correlation survives once estimated/forecast/imputed cells (or everything but official ones) are excluded. Results are keyed by a hash of the scope, transform, method, winsorisation limit, mechanical-pair setting, year/area/flag scope, and thresholds (min overlap, min variable coverage, aggregate exclusion, top-K), so re-running the same configuration reads from the store. Each build also records which pull of the cache it used; running `correlate` again after a `refresh` rebuilds automatically once the cache has moved on, without needing `--force`, which remains available to force a rebuild regardless.
+
+To build both in one run across the catalogue, see [Build the full FAOSTAT cache and store](#build-the-full-faostat-cache-and-store).
 
 **Refresh** re-pulls only domains whose cache is older than `--max-age-hours` (default 24), skipping those still fresh:
 
@@ -232,12 +234,64 @@ FAOSTAT data is provided under FAO's statistical database Terms of Use, which go
 ## Operational notes
 
 - The DuckDB correlation store is single-writer. Stop the dashboard before running `correlate`, so the store is not held open by two processes at once.
-- A first full QCL build fetches several million rows and takes several minutes; subsequent runs use the cache.
+- A full QCL download fetches several million rows and takes several minutes. `correlate` uses the local cache. `refresh` can reuse a recent pull.
 - On Windows, prefer `.venv\Scripts\<tool>.exe` over the bare command for every project tool, which removes an entire class of "not recognised" errors when more than one Python is installed.
 
-### Running on the full FAOSTAT database
+### Build the full FAOSTAT cache and store
 
-Measured on a laptop (HP EliteBook 840 G11, Intel Core Ultra 5 125U, 32 GB RAM) with every domain the bulk files can feed into the country-year panel, 49 domains in all:
+Run this block in PowerShell from the repository root after setting up the virtual environment and FAO Developer Portal credentials. Stop the dashboard first. The block reads the live catalogue, builds each supported domain's Parquet cache and area registry, then builds one DuckDB store configuration with both within-domain and cross-domain correlations using the default settings. The store is saved as `correlations.duckdb` in the configured data directory. On macOS or Linux with PowerShell (`pwsh`), set `$python` to `'./.venv/bin/python'`. [FAOSTAT public bulk catalogue](https://fenixservices.fao.org/faostat/static/bulkdownloads/datasets_E.json)
+
+As of November 2026 this covers 60 of the catalogue's 69 domains. The Explorer requires a country-year panel and leaves out the bilateral or donor/recipient tables `EA`, `FT`, `RFM` and `TM` and the survey tables `FDIQ`, `HCES`, `HS`, `MDDW` and `RLIS`. It uses the API for seven domains whose bulk files currently fail the duplicate-row check.
+
+```powershell
+$python = '.\.venv\Scripts\python.exe'
+$catalogue = Invoke-RestMethod -Uri 'https://fenixservices.fao.org/faostat/static/bulkdownloads/datasets_E.json' -TimeoutSec 30 -ErrorAction Stop
+$unsupported = 'EA', 'FDIQ', 'FT', 'HCES', 'HS', 'MDDW', 'RFM', 'RLIS', 'TM'
+$apiDomains = 'CP', 'GCE', 'GF', 'GLE', 'GT', 'PP', 'SXS'
+$domains = @($catalogue.Datasets.Dataset.DatasetCode |
+    Where-Object { $_ -and $_ -notin $unsupported } | Sort-Object -Unique)
+if ($domains.Count -eq 0) { throw 'No usable FAOSTAT domain codes found.' }
+
+$dataDir = & $python -c 'from faostat_corr.storage.cache import DATA_DIR; print(DATA_DIR.resolve())'
+if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the cache directory.' }
+$started = [DateTime]::UtcNow
+foreach ($source in 'bulk', 'api') {
+    $domainArgs = @(foreach ($domain in $domains) {
+        if (($domain -in $apiDomains) -eq ($source -eq 'api')) {
+            '--domain'
+            $domain
+        }
+    })
+    if ($domainArgs.Count -gt 0) {
+        & $python -m faostat_corr.cli build --source $source @domainArgs
+        if ($LASTEXITCODE -ne 0) { throw "Cache build failed for source $source." }
+    }
+}
+
+$missing = foreach ($domain in $domains) {
+    $raw = Get-Item -LiteralPath (Join-Path $dataDir "raw/$domain.parquet") -ErrorAction SilentlyContinue
+    $registry = Get-Item -LiteralPath (Join-Path $dataDir "registry/${domain}_area.parquet") -ErrorAction SilentlyContinue
+    if (-not $raw -or -not $registry -or $raw.LastWriteTimeUtc -lt $started -or $registry.LastWriteTimeUtc -lt $started) {
+        $domain
+    }
+}
+if ($missing) { throw "Cache or area registry was not updated for: $($missing -join ', '). See the build log." }
+
+$domainArgs = @(foreach ($domain in $domains) {
+    '--domain'
+    $domain
+})
+& $python -m faostat_corr.cli correlate @domainArgs
+if ($LASTEXITCODE -ne 0) { throw 'Correlation store build failed.' }
+```
+
+`build` can log a per-domain failure and continue. The file check stops the recipe before correlation if any requested raw cache or area registry was not written during this run. If only the correlation step was interrupted, rerun the `correlate` command with `--force` to replace any partial results.
+
+#### Build time on a 32 GB laptop
+
+Allow around **two hours** for a first 60-domain build on a laptop comparable to the HP EliteBook 840 G11 (Intel Core Ultra 5 125U, 32 GB RAM). A planning estimate is **20–30 minutes** for the cache and **75–95 minutes** for one uncapped correlation configuration. Download and API throughput affect the cache stage. The store estimate scales the benchmark below to a panel of roughly 37,000 country-years and 27,400 variables before transforms. The all-pairs calculation grows roughly with the square of the variable count, and CPU speed and cooling affect how long it takes.
+
+The earlier 49-domain bulk benchmark on that laptop took **58 minutes end to end** and peaked at **16 GB**. The 60-domain scope is wider, so it can use more memory. These are the measured times for the 49-domain run:
 
 | Step | Time | Peak memory |
 |---|---|---|
@@ -246,21 +300,20 @@ Measured on a laptop (HP EliteBook 840 G11, Intel Core Ultra 5 125U, 32 GB RAM) 
 | transform, winsorise, standardise | 1 min | 15 GB |
 | top-50 correlations for 20,727 variables (81 blocks, 7 BLAS threads) | 49 min | 16 GB |
 
-That is 35,084 country-years x 22,409 variables (3.1 GB as float32), giving 955,315 stored pairs (`logdiff`, Pearson, aggregates excluded, default thresholds). Each further transform/method configuration costs about the same again.
+The 49-domain run covered 35,084 country-years and 22,409 variables (3.1 GB as float32), giving 955,315 stored pairs (`logdiff`, Pearson, aggregates excluded, default thresholds). Each additional transform and method configuration runs the correlation stage again.
 
 Things to know at this scale:
 
-- **Leave out domains that aren't a country-year panel.** The detailed trade matrix (TM), fertiliser and forestry trade flows (RFM, FT) and development flows (EA) have a partner or donor dimension that the wide matrix would average away, and the survey-based domains (FDIQ, HCES, HS, MDDW, RLIS) have no year. Domains with an extra breakdown (months, sex, source, ...) are averaged over it.
-- **Projections double the matrix height.** Annual population (OA, to 2100) and the emissions domains (GT, GLE, GCE, to 2050) add about 18,000 future country-years that no other domain has. They don't change any coefficient, but `--year-to 2025` roughly halves the rows, and with them the build time.
+- **Limit the year range if it suits your analysis.** Adding `--year-to 2025` to `correlate` keeps the same domain selection and drops observations after 2025, including population and emissions projections. This can substantially reduce the matrix size and runtime.
 - **Overlap is often thin.** The median stored pair rests on 46 shared cells. Consider a higher `--min-overlap` for a full-catalogue build.
 - **Threads matter.** Keep the default (`--threads`, half the logical CPUs). numpy's own default ran this kernel about 4x slower on the laptop above.
-- **Plug the laptop in and close other memory-heavy apps.** The build peaked at 16 GB; on a 16 GB machine, use a smaller `--block-size` or a cloud machine.
+- **Plug the laptop in and close other memory-heavy apps.** If you run short of memory, a smaller `--block-size` reduces the correlation stage's working memory. Narrowing the year range also reduces the size of the matrices held in memory.
 
 ### Running a shared team instance
 
 For a team sharing one cache and dashboard rather than each running their own, three pieces run on a server or a shared machine: an initial build, a scheduled refresh/correlate, and the dashboard itself.
 
-**1. Build the cache once, without credentials.** `--source bulk` reads FAOSTAT's public bulk downloads directly and needs no Developer Portal account, which is the simplest way to seed a shared instance:
+**1. Build the cache and store once.** `--source bulk` reads FAOSTAT's public downloads for the raw cache. Supply Developer Portal credentials for the area registries used by the default `correlate` command.
 
 ```powershell
 .venv\Scripts\python.exe -m faostat_corr.cli build --domain WCAD --source bulk
