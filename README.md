@@ -241,55 +241,75 @@ FAOSTAT data is provided under FAO's statistical database Terms of Use, which go
 
 Run this block in PowerShell from the repository root after setting up the virtual environment and FAO Developer Portal credentials. Stop the dashboard first. The block reads the live catalogue, builds each supported domain's Parquet cache and area registry, then builds one DuckDB store configuration with both within-domain and cross-domain correlations using the default settings. The store is saved as `correlations.duckdb` in the configured data directory. On macOS or Linux with PowerShell (`pwsh`), set `$python` to `'./.venv/bin/python'`. [FAOSTAT public bulk catalogue](https://fenixservices.fao.org/faostat/static/bulkdownloads/datasets_E.json)
 
-As of November 2026 this covers 60 of the catalogue's 69 domains. The Explorer requires a country-year panel and leaves out the bilateral or donor/recipient tables `EA`, `FT`, `RFM` and `TM` and the survey tables `FDIQ`, `HCES`, `HS`, `MDDW` and `RLIS`. It uses the API for seven domains whose bulk files currently fail the duplicate-row check.
+As of November 2026 this covers 60 of the catalogue's 69 domains. The Explorer requires a country-year panel and leaves out the bilateral or donor/recipient tables `EA`, `FT`, `RFM` and `TM` and the survey tables `FDIQ`, `HCES`, `HS`, `MDDW` and `RLIS`. It uses the API for seven domains whose bulk files currently fail the duplicate-row check. The Food Aid Shipments archive (`FA`) uses FAOSTAT's `recipientarea` codelist for its area registry.
 
 ```powershell
-$python = '.\.venv\Scripts\python.exe'
-$catalogue = Invoke-RestMethod -Uri 'https://fenixservices.fao.org/faostat/static/bulkdownloads/datasets_E.json' -TimeoutSec 30 -ErrorAction Stop
-$unsupported = 'EA', 'FDIQ', 'FT', 'HCES', 'HS', 'MDDW', 'RFM', 'RLIS', 'TM'
-$apiDomains = 'CP', 'GCE', 'GF', 'GLE', 'GT', 'PP', 'SXS'
-$domains = @($catalogue.Datasets.Dataset.DatasetCode |
-    Where-Object { $_ -and $_ -notin $unsupported } | Sort-Object -Unique)
-if ($domains.Count -eq 0) { throw 'No usable FAOSTAT domain codes found.' }
+& {
+    $python = '.\.venv\Scripts\python.exe'
+    $catalogue = Invoke-RestMethod -Uri 'https://fenixservices.fao.org/faostat/static/bulkdownloads/datasets_E.json' -TimeoutSec 30 -ErrorAction Stop
+    $unsupported = 'EA', 'FDIQ', 'FT', 'HCES', 'HS', 'MDDW', 'RFM', 'RLIS', 'TM'
+    $apiDomains = 'CP', 'GCE', 'GF', 'GLE', 'GT', 'PP', 'SXS'
+    $domains = @($catalogue.Datasets.Dataset.DatasetCode |
+        Where-Object { $_ -and $_ -notin $unsupported } | Sort-Object -Unique)
+    if ($domains.Count -eq 0) { throw 'No usable FAOSTAT domain codes found.' }
 
-$dataDir = & $python -c 'from faostat_corr.storage.cache import DATA_DIR; print(DATA_DIR.resolve())'
-if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the cache directory.' }
-$started = [DateTime]::UtcNow
-foreach ($source in 'bulk', 'api') {
-    $domainArgs = @(foreach ($domain in $domains) {
-        if (($domain -in $apiDomains) -eq ($source -eq 'api')) {
-            '--domain'
+    $dataDir = & $python -c 'from faostat_corr.storage.cache import DATA_DIR; print(DATA_DIR.resolve())'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the cache directory.' }
+    $started = [DateTime]::UtcNow
+
+    if ('FA' -in $domains) {
+        @'
+from faostat_corr.access.auth import AuthManager
+from faostat_corr.access.catalogue import get_codes
+from faostat_corr.access.fetcher import fetch_domain
+from faostat_corr.storage.cache import save_area_registry, save_raw
+from faostat_corr.storage.registry import build_area_registry
+
+auth = AuthManager()
+raw, source = fetch_domain(auth, "FA", source="bulk")
+registry = build_area_registry(get_codes(auth, "FA", "recipientarea"))
+print(save_raw("FA", raw, source=source))
+print(save_area_registry("FA", registry))
+'@ | & $python -
+        if ($LASTEXITCODE -ne 0) { throw 'Could not build the FA cache and registry.' }
+    }
+
+    foreach ($source in 'bulk', 'api') {
+        $domainArgs = @(foreach ($domain in $domains) {
+            if ($domain -ne 'FA' -and (($domain -in $apiDomains) -eq ($source -eq 'api'))) {
+                '--domain'
+                $domain
+            }
+        })
+        if ($domainArgs.Count -gt 0) {
+            & $python -m faostat_corr.cli build --source $source @domainArgs
+            if ($LASTEXITCODE -ne 0) { throw "Cache build failed for source $source." }
+        }
+    }
+
+    $missing = foreach ($domain in $domains) {
+        $raw = Get-Item -LiteralPath (Join-Path $dataDir "raw/$domain.parquet") -ErrorAction SilentlyContinue
+        $registry = Get-Item -LiteralPath (Join-Path $dataDir "registry/${domain}_area.parquet") -ErrorAction SilentlyContinue
+        if (-not $raw -or -not $registry -or $raw.LastWriteTimeUtc -lt $started -or $registry.LastWriteTimeUtc -lt $started) {
             $domain
         }
-    })
-    if ($domainArgs.Count -gt 0) {
-        & $python -m faostat_corr.cli build --source $source @domainArgs
-        if ($LASTEXITCODE -ne 0) { throw "Cache build failed for source $source." }
     }
-}
+    if ($missing) { throw "Cache or area registry was not updated for: $($missing -join ', '). See the build log." }
 
-$missing = foreach ($domain in $domains) {
-    $raw = Get-Item -LiteralPath (Join-Path $dataDir "raw/$domain.parquet") -ErrorAction SilentlyContinue
-    $registry = Get-Item -LiteralPath (Join-Path $dataDir "registry/${domain}_area.parquet") -ErrorAction SilentlyContinue
-    if (-not $raw -or -not $registry -or $raw.LastWriteTimeUtc -lt $started -or $registry.LastWriteTimeUtc -lt $started) {
+    $domainArgs = @(foreach ($domain in $domains) {
+        '--domain'
         $domain
-    }
+    })
+    & $python -m faostat_corr.cli correlate @domainArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Correlation store build failed.' }
 }
-if ($missing) { throw "Cache or area registry was not updated for: $($missing -join ', '). See the build log." }
-
-$domainArgs = @(foreach ($domain in $domains) {
-    '--domain'
-    $domain
-})
-& $python -m faostat_corr.cli correlate @domainArgs
-if ($LASTEXITCODE -ne 0) { throw 'Correlation store build failed.' }
 ```
 
-`build` can log a per-domain failure and continue. The file check stops the recipe before correlation if any requested raw cache or area registry was not written during this run. If only the correlation step was interrupted, rerun the `correlate` command with `--force` to replace any partial results.
+`build` can log a per-domain failure and continue. The file check stops the recipe before correlation if any requested raw cache or area registry was not written during this run. If the correlation step was interrupted after writing results, run `correlate` again with the same domain arguments and `--force` to replace any partial results.
 
 #### Build time on a 32 GB laptop
 
-Allow around **two hours** for a first 60-domain build on a laptop comparable to the HP EliteBook 840 G11 (Intel Core Ultra 5 125U, 32 GB RAM). A planning estimate is **20–30 minutes** for the cache and **75–95 minutes** for one uncapped correlation configuration. Download and API throughput affect the cache stage. The store estimate scales the benchmark below to a panel of roughly 37,000 country-years and 27,400 variables before transforms. The all-pairs calculation grows roughly with the square of the variable count, and CPU speed and cooling affect how long it takes.
+Allow around **two hours** for a first 60-domain build on a laptop comparable to the HP EliteBook 840 G11 (Intel Core Ultra 5 125U, 32 GB RAM). A planning estimate is **25–40 minutes** for the cache and **75–95 minutes** for one uncapped correlation configuration. One November 2026 run took roughly 33 minutes to download and cache the 60 raw datasets. Download and API throughput affect the cache stage. The store estimate scales the benchmark below to a panel of roughly 37,000 country-years and 27,400 variables before transforms. The all-pairs calculation grows roughly with the square of the variable count, and CPU speed and cooling affect how long it takes.
 
 The earlier 49-domain bulk benchmark on that laptop took **58 minutes end to end** and peaked at **16 GB**. The 60-domain scope is wider, so it can use more memory. These are the measured times for the 49-domain run:
 
