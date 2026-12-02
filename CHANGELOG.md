@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. Versions follow [Semantic
 
 ## Unreleased
 
+### Added
+
+- **Streamlit Community Cloud deployment.** `faostat-corr pack-data` packs the data directory into one `.tar.gz`; a hosted app given `FAOSTAT_CORR_DATA_URL` (and optionally `FAOSTAT_CORR_DATA_SHA256`) in its environment or Streamlit secrets downloads, verifies and unpacks it on first start, so a full-catalogue build made on a capable machine can be served from a small host. Extraction refuses links and paths outside the data directory. Adds `requirements.txt`, `.streamlit/secrets.toml.example` and a README section, "Deploy to Streamlit Community Cloud". Local installs without the setting are unchanged.
+
 ### Documentation
 
 - **User Guide, presentation and figures regenerated for 0.9.0.** Chapter 5 now walks through the shared layout, the Explorer's filters and table views, the Pair Inspector's four tabs, the backtest comparison, the Leaderboard and the Heatmap. The overview, methodology (new §6.14 on consistency across transforms, and the lag now applying to the whole page), checklist, use cases and glossary are updated to match, and the presentation (`docs/FAOSTAT_Correlation_Explorer_Presentation.pptx`, 22 slides) is updated to v0.9.0 with the new theme accent, refreshed screenshots, v0.9.0 feature slides and updated live-demo script. There are seven screenshots, three of them new (`home_robustness.png`, `home_country_consistency.png`, `home_backtest.png`), each cropped to one section. `docs/tools/capture_screenshots.py` was rewritten for the new layout and takes `--chromium` / `PLAYWRIGHT_CHROMIUM` to reuse an installed browser.

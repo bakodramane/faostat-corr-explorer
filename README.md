@@ -329,6 +329,35 @@ Things to know at this scale:
 - **Threads matter.** Keep the default (`--threads`, half the logical CPUs). numpy's own default ran this kernel about 4x slower on the laptop above.
 - **Plug the laptop in and close other memory-heavy apps.** If you run short of memory, a smaller `--block-size` reduces the correlation stage's working memory. Narrowing the year range also reduces the size of the matrices held in memory.
 
+### Deploy to Streamlit Community Cloud
+
+Community Cloud gives each app about 2.7 GB of memory, so it cannot run a full-catalogue build (around 16 GB and two hours, above). Build the data on a capable machine, publish it as one archive, and let the hosted app download it on first start.
+
+**1. Build and pack the data.** Run the full build above, then pack the data directory (raw cache, area registries, manifest and `correlations.duckdb`) into one archive. The command prints the archive's size and SHA-256.
+
+```powershell
+.venv\Scripts\python.exe -m faostat_corr.cli pack-data --out faostat-corr-data.tar.gz
+```
+
+**2. Publish the archive.** Upload it as an asset on a GitHub release of this repository (Releases → Draft a new release, tag e.g. `data-2026-12-02`, attach the file; assets can be up to 2 GB). The asset's download link is the data URL. Any HTTPS link that downloads the file directly also works.
+
+**3. Create the app** at [share.streamlit.io](https://share.streamlit.io) → Create app → Deploy a public app from GitHub:
+
+- Repository: this repository; branch: `main`
+- Main file path: `src/faostat_corr/app/Home.py` (keeps the Leaderboard and Heatmap pages, which Streamlit finds next to it)
+- Advanced settings → Python version: 3.12
+- Advanced settings → Secrets: paste the contents of [`.streamlit/secrets.toml.example`](.streamlit/secrets.toml.example) with your data URL (and, optionally, the SHA-256 from step 1)
+
+Community Cloud installs the package from `requirements.txt` and applies the theme in `.streamlit/config.toml`. On first start the app downloads and unpacks the archive into `./data` (a spinner shows while it does); later starts and page loads skip the download because a marker file records the URL already fetched.
+
+**Updating the data.** Rebuild and pack, publish the archive under a new release tag, change `FAOSTAT_CORR_DATA_URL` in the app's Secrets, and reboot the app. A new URL triggers a fresh download.
+
+Things to know on Community Cloud:
+
+- **Keep the Explorer's live scope small.** The Leaderboard reads the precomputed store and stays light. The Explorer and Heatmap load the selected domains into memory, and a scope spanning dozens of large domains can exceed the app's memory and restart it. A handful of domains at a time works well.
+- **Credentials are not needed** to serve a prebuilt archive. The hosted app never calls the FAO Developer Portal; building and refreshing happen on your own machine.
+- **The app is public** unless you restrict viewers in the app's sharing settings. The archive itself is as public as wherever you upload it.
+
 ### Running a shared team instance
 
 For a team sharing one cache and dashboard rather than each running their own, three pieces run on a server or a shared machine: an initial build, a scheduled refresh/correlate, and the dashboard itself.

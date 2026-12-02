@@ -9,6 +9,7 @@ dist/
 # Ignore local Streamlit settings and secrets, but track the shared theme.
 .streamlit/*
 !.streamlit/config.toml
+!.streamlit/secrets.toml.example
 
 # Local Claude Code tooling state (preview launch config, run locks) - not
 # part of the application.
@@ -17,3 +18,6 @@ dist/
 .env
 
 data/
+
+# Data bundles made by `faostat-corr pack-data`.
+*.tar.gz

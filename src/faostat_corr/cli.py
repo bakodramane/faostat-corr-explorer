@@ -370,6 +370,19 @@ def export_store(out: str, config_hash: str | None = None) -> None:
     logger.info("Wrote %d correlation row(s) to %s%s", count, out, suffix)
 
 
+def pack_data(out: str) -> None:
+    """Pack the whole data directory (raw cache, area registries, manifest
+    and correlation store) into one archive for a hosted deployment to fetch
+    via FAOSTAT_CORR_DATA_URL (storage.bundle, README "Deploy to Streamlit
+    Community Cloud")."""
+    from faostat_corr.storage.bundle import pack_bundle
+
+    count, digest = pack_bundle(Path(out))
+    size_mb = Path(out).stat().st_size / 1e6
+    logger.info("Packed %d file(s) into %s (%.1f MB)", count, out, size_mb)
+    logger.info("sha256: %s", digest)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="faostat-corr", description="FAOSTAT correlation explorer CLI"
@@ -567,6 +580,15 @@ def main(argv: list[str] | None = None) -> None:
         help="Export only this configuration's rows (default: the whole store).",
     )
 
+    pack_data_parser = subparsers.add_parser(
+        "pack-data",
+        help="Pack the data directory into one .tar.gz for a hosted deployment "
+        "to download on start (FAOSTAT_CORR_DATA_URL).",
+    )
+    pack_data_parser.add_argument(
+        "--out", default="faostat-corr-data.tar.gz", help="Destination archive path."
+    )
+
     args = parser.parse_args(argv)
     if args.command in ("build", "refresh", "correlate"):
         sync_warning = data_dir_sync_warning()
@@ -616,6 +638,8 @@ def main(argv: list[str] | None = None) -> None:
         )
     elif args.command == "export-store":
         export_store(out=args.out, config_hash=args.config_hash)
+    elif args.command == "pack-data":
+        pack_data(out=args.out)
 
 
 if __name__ == "__main__":

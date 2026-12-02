@@ -414,9 +414,13 @@ def render_methodology_popover() -> None:
 
 
 def render_page_header(title: str, subtitle: str) -> None:
-    """Page title with a one-line subtitle and the methodology popover."""
+    """Page title with a one-line subtitle and the methodology popover.
+
+    Every page calls this before reading any data, so it is also where a
+    hosted deployment fetches its prebuilt data bundle (storage.bundle)."""
     import streamlit as st
 
+    ensure_deployed_data()
     with st.container(horizontal=True, vertical_alignment="bottom"):
         st.title(title, width="stretch")
         render_methodology_popover()
@@ -1161,3 +1165,59 @@ def cache_status_table(domains: list[str], *, now: datetime | None = None) -> pd
     table["Flags"] = [domain_has_flags(d) for d in domains]
     table["Area registry"] = [area_registry_path(d).exists() for d in domains]
     return table
+
+
+# --- Hosted deployment ---------------------------------------------------------------
+
+
+def _deployment_setting(name: str) -> str | None:
+    """A setting from the environment, or from Streamlit secrets (how
+    Streamlit Community Cloud supplies configuration). A missing secrets
+    file is normal for a local install."""
+    import os
+
+    import streamlit as st
+
+    value = os.environ.get(name)
+    if value:
+        return value
+    try:
+        value = st.secrets.get(name)
+    except Exception:  # no secrets.toml, or an unreadable one
+        return None
+    return str(value) if value else None
+
+
+def ensure_deployed_data() -> None:
+    """Download and unpack the prebuilt data bundle once per server process
+    when FAOSTAT_CORR_DATA_URL is configured; a no-op otherwise."""
+    import streamlit as st
+
+    from faostat_corr.storage.bundle import DATA_SHA256_ENV_VAR, DATA_URL_ENV_VAR
+
+    url = _deployment_setting(DATA_URL_ENV_VAR)
+    if not url:
+        return
+    try:
+        _fetch_bundle_once(url, _deployment_setting(DATA_SHA256_ENV_VAR))
+    except Exception as exc:  # surface it on the page rather than a stack trace
+        st.error(f"Could not load the data bundle from the configured {DATA_URL_ENV_VAR}: {exc}")
+        st.stop()
+
+
+_BUNDLE_FETCHER = None
+
+
+def _fetch_bundle_once(url: str, expected_sha256: str | None) -> bool:
+    """st.cache_resource around storage.bundle.ensure_bundle, created on
+    first use so importing this module never needs a Streamlit runtime."""
+    global _BUNDLE_FETCHER
+    if _BUNDLE_FETCHER is None:
+        import streamlit as st
+
+        from faostat_corr.storage.bundle import ensure_bundle
+
+        _BUNDLE_FETCHER = st.cache_resource(
+            show_spinner="Downloading the FAOSTAT data bundle (first start only)..."
+        )(lambda url, expected_sha256: ensure_bundle(url, expected_sha256=expected_sha256))
+    return _BUNDLE_FETCHER(url, expected_sha256)
