@@ -85,7 +85,7 @@ The hosted dashboard reads three settings:
 | `FAOSTAT_CORR_DATA_SHA256` | Its checksum. Recommended: a mismatch stops the download from being used. |
 | `FAOSTAT_CORR_DATA_TOKEN` | A bearer token, only for a private download location. Store it as a secret. |
 
-When the data directory is empty, the first page view downloads, checks and unpacks the snapshot, then the dashboard starts normally. When the data directory already holds a cache, nothing is downloaded.
+When the data directory is empty, the first page view downloads, checks and unpacks the snapshot, then the dashboard starts normally. The download can take several minutes on a slow connection (about 7 minutes for the 382 MB snapshot on a 1 MB/s link). Certificates are checked against the operating system's trust store, so it also works on networks that inspect HTTPS, as long as the organisation's root certificate is installed. When the data directory already holds a cache, nothing is downloaded.
 
 ## 5. Choose a host
 
@@ -185,6 +185,7 @@ Keep at least the previous snapshot, so you can roll back by pointing the host a
 | Symptom | Likely cause and fix |
 |---|---|
 | "The data snapshot could not be loaded: Checksum mismatch" | The URL points to a different file than the checksum. Copy both again from the release's `.sha256` file, then reboot the app. |
+| "...could not download the snapshot: ... CERTIFICATE_VERIFY_FAILED" | The downloader checks certificates against the operating system's trust store, so this usually means the machine does not trust the certificate it was shown. On a network that inspects HTTPS, ask IT to install the organisation's root certificate in the system store. Do not turn verification off. As a stopgap, download the zip with `gh release download` or a browser and pass its local path to `fetch-snapshot`. |
 | "...could not download the snapshot: HTTP Error 404" | The URL is wrong, or the snapshot is private and no token is set. |
 | The pages say no domains are cached | `FAOSTAT_CORR_DATA_URL` is not set, or the app was not rebooted after it was set. |
 | `pack-snapshot` refuses because a `.wal` file exists | The store is open. Stop the dashboard and any `correlate` run, then pack again. |
