@@ -1,0 +1,22 @@
+# Keep secrets, local data and tooling out of the image build context.
+.env
+.env.*
+!.env.example
+.git
+.github
+.venv
+venv
+data
+.claude
+.pytest_cache
+.ruff_cache
+**/__pycache__
+**/*.pyc
+*.egg-info
+build
+dist
+docs
+tests
+scripts
+deploy
+.streamlit/secrets.toml

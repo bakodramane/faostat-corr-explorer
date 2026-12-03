@@ -5,6 +5,7 @@ import json
 import pandas as pd
 import streamlit as st
 
+from faostat_corr.app.bootstrap import ensure_data_snapshot
 from faostat_corr.app.components import (
     PairConfig,
     cached_area_labels,
@@ -29,6 +30,7 @@ PAGE = "leaderboard"
 export_package_version = package_version()
 
 st.set_page_config(page_title="Leaderboard - FAOSTAT Correlation Explorer", layout="wide")
+ensure_data_snapshot()
 render_page_header(
     "Leaderboard",
     "The strongest stored pairs from `faostat-corr correlate` - each variable's precomputed top-K "

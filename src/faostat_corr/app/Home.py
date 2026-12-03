@@ -3,6 +3,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
+from faostat_corr.app.bootstrap import ensure_data_snapshot
 from faostat_corr.app.components import (
     EXPLORER_PRESETS,
     SIGN_OPTIONS,
@@ -49,6 +50,7 @@ export_package_version = package_version()
 limit_blas_threads()
 
 st.set_page_config(page_title="FAOSTAT Correlation Explorer", layout="wide")
+ensure_data_snapshot()
 render_page_header(
     "FAOSTAT Correlation Explorer",
     "Rank every variable in scope against one target as a candidate imputation predictor - exploratory "

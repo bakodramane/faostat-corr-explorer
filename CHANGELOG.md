@@ -4,6 +4,16 @@ All notable changes to this project are recorded here. Versions follow [Semantic
 
 ## Unreleased
 
+### Added - deployment
+
+- **Data snapshots for hosted dashboards.** `faostat-corr pack-snapshot --out FILE.zip` zips the cache, area registries, manifest and correlation store and writes a SHA-256 file beside it; `faostat-corr fetch-snapshot` downloads (https) or copies such a zip into the data directory, checks the checksum, and extracts only the expected files with path checks, moving `manifest.json` in last. Each dashboard page now fetches the snapshot named by `FAOSTAT_CORR_DATA_URL` (with optional `FAOSTAT_CORR_DATA_SHA256` and `FAOSTAT_CORR_DATA_TOKEN`, read from the environment, `.env` or Streamlit secrets) on first start when the data directory is empty; locally, with no URL set, nothing changes.
+- **Hosting files.** `requirements.txt` for Streamlit Community Cloud, a `Dockerfile` and `.dockerignore` for any Docker host, and `deploy/huggingface/` (Dockerfile and Space card) for a Hugging Face Docker Space.
+- **`docs/deployment.md`**, a step-by-step guide to building, packing, publishing, hosting, updating and sharing the dashboard.
+
+### Fixed - configuration
+
+- Removed a stray `aostat-corr-data` line from `.env.example`.
+
 ### Documentation
 
 - **User Guide, presentation and figures regenerated for 0.9.0.** Chapter 5 now walks through the shared layout, the Explorer's filters and table views, the Pair Inspector's four tabs, the backtest comparison, the Leaderboard and the Heatmap. The overview, methodology (new §6.14 on consistency across transforms, and the lag now applying to the whole page), checklist, use cases and glossary are updated to match, and the presentation (`docs/FAOSTAT_Correlation_Explorer_Presentation.pptx`, 22 slides) is updated to v0.9.0 with the new theme accent, refreshed screenshots, v0.9.0 feature slides and updated live-demo script. There are seven screenshots, three of them new (`home_robustness.png`, `home_country_consistency.png`, `home_backtest.png`), each cropped to one section. `docs/tools/capture_screenshots.py` was rewritten for the new layout and takes `--chromium` / `PLAYWRIGHT_CHROMIUM` to reuse an installed browser.
