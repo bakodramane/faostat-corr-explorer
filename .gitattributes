@@ -1,2 +1,7 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Container build files are read by Linux shells: keep LF line endings.
+Dockerfile text eol=lf
+**/Dockerfile text eol=lf
+.dockerignore text eol=lf

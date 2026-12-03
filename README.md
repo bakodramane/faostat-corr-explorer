@@ -196,10 +196,14 @@ faostat-corr-explorer/
 ├── .gitignore
 ├── .streamlit/config.toml   # dashboard theme
 ├── pyproject.toml
+├── requirements.txt # installs the package on hosts that read requirements.txt
+├── Dockerfile       # container image for a hosted dashboard
+├── deploy/huggingface/  # Dockerfile and Space card for a Hugging Face Space
 ├── .github/workflows/
 │   └── tests.yml    # CI: ruff + pytest on Ubuntu/Windows, Python 3.11/3.12
 ├── docs/
 │   ├── architecture.md
+│   ├── deployment.md # hosting and sharing the dashboard
 │   ├── build-prompt.md
 │   ├── r_example.R
 │   ├── figures/     # screenshots and chart images for the user guide/deck
@@ -208,7 +212,7 @@ faostat-corr-explorer/
 │   └── FAOSTAT_Correlation_Explorer_Presentation.pptx
 ├── src/faostat_corr/
 │   ├── access/      # auth, catalogue, item-chunked and bulk fetch
-│   ├── storage/     # cache, registry, DuckDB correlation store
+│   ├── storage/     # cache, registry, DuckDB correlation store, data snapshots
 │   ├── transform/   # transforms, filters, standardisation, wide matrix
 │   ├── engine/      # masked correlation, blocked top-K, relationships, significance, coverage,
 │   │                # backtest, residuals, country_spread
@@ -218,7 +222,7 @@ faostat-corr-explorer/
 │   │   └── pages/
 │   │       ├── 1_Leaderboard.py
 │   │       └── 2_Heatmap.py
-│   └── cli.py       # build, correlate, refresh
+│   └── cli.py       # build, correlate, refresh, export-store, pack/fetch-snapshot
 ├── tests/
 ├── scripts/         # verify_all.py and per-milestone verification scripts,
 │                    # make_demo_data.py (synthetic cache for docs/figures)
@@ -328,6 +332,10 @@ Things to know at this scale:
 - **Overlap is often thin.** The median stored pair rests on 46 shared cells. Consider a higher `--min-overlap` for a full-catalogue build.
 - **Threads matter.** Keep the default (`--threads`, half the logical CPUs). numpy's own default ran this kernel about 4x slower on the laptop above.
 - **Plug the laptop in and close other memory-heavy apps.** If you run short of memory, a smaller `--block-size` reduces the correlation stage's working memory. Narrowing the year range also reduces the size of the matrices held in memory.
+
+### Deploying and sharing the dashboard
+
+To share the dashboard with colleagues or country experts, build the data on one machine, pack it with `faostat-corr pack-snapshot`, and let the hosted dashboard fetch it on first start (`FAOSTAT_CORR_DATA_URL`). [docs/deployment.md](docs/deployment.md) walks through an internal server, a Docker container, a Hugging Face Space and Streamlit Community Cloud, with their memory limits and access control.
 
 ### Running a shared team instance
 

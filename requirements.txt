@@ -1,0 +1,3 @@
+# For hosts that install from requirements.txt (Streamlit Community Cloud).
+# Installs this package and its dependencies from pyproject.toml.
+.

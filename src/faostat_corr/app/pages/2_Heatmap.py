@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import streamlit as st
 
+from faostat_corr.app.bootstrap import ensure_data_snapshot
 from faostat_corr.app.components import (
     PairConfig,
     column_config_for,
@@ -36,6 +37,7 @@ ANNOTATE_MAX_VARIABLES = 18
 export_package_version = package_version()
 
 st.set_page_config(page_title="Heatmap - FAOSTAT Correlation Explorer", layout="wide")
+ensure_data_snapshot()
 render_page_header(
     "Within-domain heatmap",
     "Pairwise correlations among a domain's best-covered variables, narrowed to a legible set before "

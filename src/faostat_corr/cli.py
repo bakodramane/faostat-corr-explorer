@@ -25,6 +25,7 @@ from faostat_corr.engine.topk import (
     build_topk_blocks,
 )
 from faostat_corr.storage.cache import (
+    DATA_DIR,
     DEFAULT_DOMAIN,
     data_dir_sync_warning,
     domain_manifest_entry,
@@ -43,6 +44,15 @@ from faostat_corr.storage.correlation_store import (
     write_topk_block,
 )
 from faostat_corr.storage.registry import build_area_registry
+from faostat_corr.storage.snapshot import (
+    SNAPSHOT_SHA256_ENV_VAR,
+    SNAPSHOT_TOKEN_ENV_VAR,
+    SNAPSHOT_URL_ENV_VAR,
+    SnapshotError,
+    fetch_snapshot,
+    pack_snapshot,
+    snapshot_setting,
+)
 from faostat_corr.transform.filters import (
     DEFAULT_MIN_VARIABLE_COVERAGE,
     area_codes_for_group,
@@ -370,6 +380,30 @@ def export_store(out: str, config_hash: str | None = None) -> None:
     logger.info("Wrote %d correlation row(s) to %s%s", count, out, suffix)
 
 
+def pack_snapshot_command(out: str) -> None:
+    """Zip the cache and correlation store for a hosted dashboard
+    (docs/deployment.md)."""
+    path, checksum = pack_snapshot(Path(out))
+    size_mb = path.stat().st_size / 1e6
+    logger.info("Wrote %s (%.1f MB), SHA-256 %s", path, size_mb, checksum)
+    logger.info("Checksum also saved to %s.sha256", path)
+
+
+def fetch_snapshot_command(url: str | None, sha256: str | None, force: bool) -> None:
+    """Download and unpack a snapshot made by pack-snapshot into the data
+    directory, falling back to the FAOSTAT_CORR_DATA_* environment
+    variables for the URL and checksum."""
+    url = url or snapshot_setting(SNAPSHOT_URL_ENV_VAR)
+    if not url:
+        raise SnapshotError(f"Give --url or set {SNAPSHOT_URL_ENV_VAR}.")
+    sha256 = sha256 or snapshot_setting(SNAPSHOT_SHA256_ENV_VAR)
+    fetched = fetch_snapshot(url, sha256=sha256, token=snapshot_setting(SNAPSHOT_TOKEN_ENV_VAR), force=force)
+    if fetched:
+        logger.info("Snapshot unpacked into %s", DATA_DIR.resolve())
+    else:
+        logger.info("%s already holds a cache; pass --force to replace it.", DATA_DIR.resolve())
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="faostat-corr", description="FAOSTAT correlation explorer CLI"
@@ -567,6 +601,29 @@ def main(argv: list[str] | None = None) -> None:
         help="Export only this configuration's rows (default: the whole store).",
     )
 
+    pack_parser = subparsers.add_parser(
+        "pack-snapshot",
+        help="Zip the cache and correlation store into one file for a hosted dashboard "
+        "(see docs/deployment.md). Stop the dashboard first.",
+    )
+    pack_parser.add_argument(
+        "--out", required=True, help="Destination .zip path (a .sha256 file is written beside it)."
+    )
+
+    fetch_parser = subparsers.add_parser(
+        "fetch-snapshot",
+        help="Download (https) or copy (local path) a snapshot made by pack-snapshot into the data directory.",
+    )
+    fetch_parser.add_argument(
+        "--url", default=None, help=f"Snapshot URL or local path (default: ${SNAPSHOT_URL_ENV_VAR})."
+    )
+    fetch_parser.add_argument(
+        "--sha256", default=None, help=f"Expected SHA-256 of the zip (default: ${SNAPSHOT_SHA256_ENV_VAR})."
+    )
+    fetch_parser.add_argument(
+        "--force", action="store_true", help="Replace files even if the data directory already holds a cache."
+    )
+
     args = parser.parse_args(argv)
     if args.command in ("build", "refresh", "correlate"):
         sync_warning = data_dir_sync_warning()
@@ -616,6 +673,15 @@ def main(argv: list[str] | None = None) -> None:
         )
     elif args.command == "export-store":
         export_store(out=args.out, config_hash=args.config_hash)
+    elif args.command in ("pack-snapshot", "fetch-snapshot"):
+        try:
+            if args.command == "pack-snapshot":
+                pack_snapshot_command(args.out)
+            else:
+                fetch_snapshot_command(args.url, args.sha256, args.force)
+        except SnapshotError as exc:
+            logger.error("%s", exc)
+            raise SystemExit(1) from exc
 
 
 if __name__ == "__main__":
