@@ -269,7 +269,11 @@ _COLUMN_SPECS: dict[str, tuple[str, str, str]] = {
     "gap_fill_share": ("share", "Gap fill %", "Share of the target's missing cells this candidate is present for."),
     "gap_fill_recent_share": ("share", "Recent 5y %", "The same share over the cache's most recent 5 years."),
     "imputation_score": ("score", "Imputation score", "|r| x gap fill share - a heuristic ranking aid."),
-    "relationship": ("text", "Relationship", "Related by definition: identity, same_item, derived_domain or none."),
+    "relationship": (
+        "text",
+        "Relationship",
+        "Related by definition: identity, same_item, nested_item, derived_domain, near_identical or none.",
+    ),
     "median_r": ("r", "Country median r", "Median of the pair's per-country correlations."),
     "iqr_r": ("r", "IQR", "Interquartile range of the per-country correlations."),
     "same_sign_share": ("share", "Same-sign %", "Share of countries whose own r has the pooled r's sign."),
@@ -568,8 +572,10 @@ def render_correlation_controls(
             "Hide pairs related by definition",
             value=hide_mechanical_default,
             key=f"{prefix}_hide_mechanical",
-            help="Pairs that are related by construction: a yield against its own production or area, "
-            "the same item across domains, or a domain derived from another.",
+            help="Pairs related by construction rather than by co-movement: two elements of one item "
+            "that are defined from each other (units, currencies, per-capita forms, yield, calories, "
+            "emission factors), the same item in two domains, an aggregate and its component or "
+            "by-product, a domain derived from another, and any pair with |r| ≥ 0.999.",
         )
 
     defaults = {

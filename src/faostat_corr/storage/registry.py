@@ -37,6 +37,20 @@ def build_variable_registry(raw: pd.DataFrame) -> pd.DataFrame:
     return registry
 
 
+def build_variable_labels(labels: pd.DataFrame) -> pd.DataFrame:
+    """storage.cache.load_variable_labels' frame with the same variable_id
+    and display label columns build_variable_registry adds."""
+    labels = labels.copy()
+    labels["variable_id"] = list(
+        zip(labels["domain_code"], labels["element_code"], labels["item_code"])
+    )
+    labels["label"] = [
+        _variable_label(element, item, unit)
+        for element, item, unit in zip(labels["element"], labels["item"], labels["unit"])
+    ]
+    return labels
+
+
 def _variable_label(element, item, unit) -> str:
     """"Element - Item (unit)", leaving out the unit where a domain has none
     (index domains such as QI and TI carry no Unit at all, and some others

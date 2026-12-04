@@ -20,9 +20,16 @@ from faostat_corr.app.components import (
 from faostat_corr.app.export import build_about_sheet, package_version, with_provenance
 from faostat_corr.domains import domain_help, domain_label
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP
-from faostat_corr.storage.cache import DEFAULT_DOMAIN, domain_manifest_entry, load_raw_multi
-from faostat_corr.storage.correlation_store import leaderboard, list_configs, open_store
-from faostat_corr.storage.registry import build_variable_registry
+from faostat_corr.engine.relationships import (
+    NEAR_IDENTICAL_ABS_R,
+    RELATIONSHIP_DESCRIPTIONS,
+    RelationshipLookup,
+    build_relationship_lookup,
+    classify_pairs,
+)
+from faostat_corr.storage.cache import DEFAULT_DOMAIN, domain_manifest_entry, load_variable_labels
+from faostat_corr.storage.correlation_store import classified_leaderboard, list_configs, open_store
+from faostat_corr.storage.registry import build_variable_labels
 from faostat_corr.transform.flags import DEFAULT_FLAG_FILTER
 
 ANY = "(any)"
@@ -60,49 +67,91 @@ def _list_configs() -> pd.DataFrame:
     return list_configs(_store())
 
 
+_DETAIL_COLUMNS = ["element_code", "item_code", "element", "item", "unit", "label"]
+_LOOKUP_COLUMNS = ["variable_id", "domain_code", "item_code", "item", "element"]
+
+
+@st.cache_data(show_spinner="Loading variable details...")
+def _domain_variable_labels(domain_code: str) -> pd.DataFrame:
+    """element/item codes, labels and unit for every variable in
+    `domain_code`, read from the label columns of the domain's cache only
+    (storage.cache.load_variable_labels), not the whole long-format table.
+    Empty (same columns) if the domain's cache is missing."""
+    try:
+        labels = build_variable_labels(load_variable_labels(domain_code))
+    except FileNotFoundError:
+        return pd.DataFrame(columns=[*_DETAIL_COLUMNS, "variable_id", "domain_code"])
+    return labels
+
+
+def _domain_variable_registry(domain_code: str) -> pd.DataFrame:
+    """_domain_variable_labels indexed by the same "{element_code}:{item_code}"
+    string the board's var_a/var_b columns use - so the display labels and an
+    export's per-side codes and unit (review item B6) come from one parquet
+    read per domain."""
+    labels = _domain_variable_labels(domain_code)
+    details = labels[_DETAIL_COLUMNS].copy()
+    details.index = [
+        f"{element}:{item}" for element, item in zip(labels["element_code"], labels["item_code"])
+    ]
+    return details
+
+
+@st.cache_resource(show_spinner="Loading variable labels for relationship checks...")
+def _relationship_lookup(domain_codes: tuple[str, ...]) -> RelationshipLookup:
+    """One relationship lookup over every domain in the store, so pairs are
+    classified with the same label vocabulary a full build uses. Held as a
+    resource: the lookup caches its per-label and per-pair decisions."""
+    frames = [_domain_variable_labels(domain)[_LOOKUP_COLUMNS] for domain in domain_codes]
+    frames = [frame for frame in frames if not frame.empty]
+    if not frames:
+        return build_relationship_lookup(pd.DataFrame(columns=_LOOKUP_COLUMNS))
+    return build_relationship_lookup(pd.concat(frames, ignore_index=True))
+
+
+def _variable_ids(domains: pd.Series, variables: pd.Series) -> list[tuple[str, str, str]]:
+    return [
+        (domain, *variable.split(":", 1)) for domain, variable in zip(domains, variables)
+    ]
+
+
 @st.cache_data(show_spinner="Querying the correlation store...")
 def _query_leaderboard(
     domain_a, domain_b, config_hash, min_overlap, sort_by, limit, hide_mechanical, deduplicate=True,
-    cross_domain_only=False, sign="all",
+    cross_domain_only=False, sign="all", abs_r_range=(0.0, 1.0),
 ):
+    """The board, with every row's relationship classified by the current
+    rules (engine.relationships), whatever classifier the store was built
+    with. Returns (board, complete) - see classified_leaderboard."""
     conn = _store()
-    return leaderboard(
+    lookup = _relationship_lookup(tuple(_known_domains()))
+
+    def _classify(rows: pd.DataFrame) -> list[str]:
+        return classify_pairs(
+            _variable_ids(rows["domain_a"], rows["var_a"]),
+            _variable_ids(rows["domain_b"], rows["var_b"]),
+            lookup,
+            r=rows["r"],
+        )
+
+    abs_r_min, abs_r_max = abs_r_range
+    return classified_leaderboard(
         conn,
+        classify=_classify,
+        limit=limit,
+        hide_mechanical=hide_mechanical,
+        near_identical_abs_r=NEAR_IDENTICAL_ABS_R,
         domain_a=domain_a,
         domain_b=domain_b,
         config_hash=config_hash,
         min_overlap=min_overlap,
         sort_by=sort_by,
-        limit=limit,
-        hide_mechanical=hide_mechanical,
         deduplicate=deduplicate,
         cross_domain_only=cross_domain_only,
         sign=sign,
+        abs_r_min=abs_r_min if abs_r_min > 0 else None,
+        abs_r_max=abs_r_max if abs_r_max < 1 else None,
     )
-
-
-_DETAIL_COLUMNS = ["element_code", "item_code", "element", "item", "unit", "label"]
-
-
-@st.cache_data(show_spinner="Loading variable details...")
-def _domain_variable_registry(domain_code: str) -> pd.DataFrame:
-    """element/item codes, labels and unit for every variable in
-    `domain_code`, indexed by the same "{element_code}:{item_code}" string
-    board's var_a/var_b columns use - so the display labels and an export's
-    per-side codes and unit (review item B6) come from one parquet read and
-    one registry build per domain. Empty (same columns) if the domain's
-    cache is missing."""
-    try:
-        raw = load_raw_multi([domain_code])
-    except FileNotFoundError:
-        return pd.DataFrame(columns=_DETAIL_COLUMNS)
-    registry = build_variable_registry(raw)
-    details = registry[_DETAIL_COLUMNS].copy()
-    details.index = [
-        f"{element}:{item}"
-        for element, item in zip(registry["element_code"], registry["item_code"])
-    ]
-    return details
 
 
 def _label_lookup(domain_code: str) -> dict[str, str]:
@@ -211,14 +260,25 @@ sort_by = st.sidebar.radio(
     "Sort by", ["abs_r", "r"], format_func=lambda s: "|r|" if s == "abs_r" else "r"
 )
 limit = st.sidebar.number_input("Rows to show", min_value=10, max_value=5000, value=200, step=10)
+abs_r_range = st.sidebar.slider(
+    "|r| range",
+    min_value=0.0,
+    max_value=1.0,
+    value=(0.0, 1.0),
+    step=0.01,
+    format="%.2f",
+    help="Keep only pairs whose absolute correlation lies in this range, bounds included. "
+    "For example, 0.70 to 0.90 shows strong pairs while leaving out near-perfect ones.",
+)
 hide_mechanical = st.sidebar.checkbox(
     "Hide pairs related by definition",
     value=True,
-    help="Pairs related by construction: a yield against its own production or area, the same "
-    "item across domains, or a domain derived from another. Only has an effect against a store "
-    "built with `--mechanical tag`; "
-    "the default `--mechanical exclude` build never stores these pairs in "
-    "the first place.",
+    help="Pairs related by construction rather than by co-movement: two elements of one item "
+    "that are defined from each other (units, currencies, per-capita forms, yield, calories, "
+    "emission factors), the same item in two domains, an aggregate and its component or "
+    "by-product, a domain derived from another, and any pair with "
+    f"|r| ≥ {NEAR_IDENTICAL_ABS_R}. Checked with the current rules on every load, whatever "
+    "the store was built with.",
 )
 deduplicate = st.sidebar.checkbox(
     "Hide mirrored duplicate pairs (A–B / B–A)",
@@ -245,7 +305,7 @@ def _none_if_any(value: str) -> str | None:
     return None if value == ANY else value
 
 
-board = _query_leaderboard(
+board, board_complete = _query_leaderboard(
     _none_if_any(domain_a),
     _none_if_any(domain_b),
     config_hash,
@@ -256,15 +316,23 @@ board = _query_leaderboard(
     deduplicate,
     cross_domain_only,
     sign,
-).copy()
+    (float(abs_r_range[0]), float(abs_r_range[1])),
+)
+board = board.copy()
 
 if board.empty:
     st.info(
         "No correlations match these filters. Lower the minimum shared observations, widen the "
-        "source/target domain filters, untick 'Hide pairs related by definition', or pick "
-        "another configuration."
+        "|r| range or the source/target domain filters, untick 'Hide pairs related by "
+        "definition', or pick another configuration."
     )
     st.stop()
+if not board_complete:
+    st.warning(
+        f"Only {len(board):,} pairs not related by definition were found among the strongest "
+        "rows of this configuration. Narrow the |r| range or the domain filters to search "
+        "further."
+    )
 
 board["label_a"] = [
     _label_lookup(d).get(v, v) for d, v in zip(board["domain_a"], board["var_a"])
@@ -388,13 +456,16 @@ config = {
     "hide mirrored duplicate pairs": deduplicate,
     "cross-domain pairs only": cross_domain_only,
     "sign filter": sign,
+    "|r| range filter (bounds included)": f"{abs_r_range[0]:.2f} to {abs_r_range[1]:.2f}",
     "variable search": search.strip() or "(none)",
     "rows in this export": len(export_df),
 }
 column_notes = {
     "r": "Pearson or Spearman coefficient (method) under this configuration's transform.",
     "n": "Shared (area, year) cells the coefficient rests on.",
-    "relationship": "Whether this pair is related by definition (identity/same_item/derived_domain/none).",
+    "relationship": "Whether this pair is related by definition, classified with the current "
+    "rules: "
+    + "; ".join(f"{name}: {text}" for name, text in RELATIONSHIP_DESCRIPTIONS.items()),
     "element_code_a / item_code_a / unit_a": "FAOSTAT codes and unit for the first variable (label_a).",
     "element_code_b / item_code_b / unit_b": "FAOSTAT codes and unit for the second variable (label_b).",
 }

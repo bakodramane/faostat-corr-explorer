@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import duckdb
@@ -380,6 +380,10 @@ def leaderboard(
     deduplicate: bool = True,
     cross_domain_only: bool = False,
     sign: str = "all",
+    abs_r_min: float | None = None,
+    abs_r_max: float | None = None,
+    max_abs_r_exclusive: float | None = None,
+    offset: int = 0,
 ) -> pd.DataFrame:
     """Global leaderboard of stored correlate pairs, filtered by domain,
     transform, method, exclude_aggregates/config_hash, and min_overlap,
@@ -405,7 +409,15 @@ def leaderboard(
 
     cross_domain_only (default False) keeps only pairs whose two variables
     come from different domains; sign ("all", "positive" or "negative")
-    keeps only r > 0 or r < 0. Both are applied in SQL before LIMIT."""
+    keeps only r > 0 or r < 0. Both are applied in SQL before LIMIT.
+
+    abs_r_min and abs_r_max keep only rows with abs_r_min <= |r| <= abs_r_max
+    (either bound may be None); max_abs_r_exclusive additionally keeps only
+    |r| < that value, which is how a caller hiding near-identical pairs
+    (engine.relationships.NEAR_IDENTICAL_ABS_R) drops them in SQL rather
+    than paging through them. Ties in the sort order are broken by the
+    pair's own identifiers, so successive pages read with `offset` never
+    overlap or skip a row."""
     if sign not in LEADERBOARD_SIGNS:
         raise ValueError(f"Unknown sign {sign!r}; expected one of {LEADERBOARD_SIGNS}.")
     clauses = ["n >= ?"]
@@ -429,6 +441,15 @@ def leaderboard(
             params.append(value)
     if hide_mechanical:
         clauses.append("relationship = 'none'")
+    if abs_r_min is not None:
+        clauses.append("abs(r) >= ?")
+        params.append(float(abs_r_min))
+    if abs_r_max is not None:
+        clauses.append("abs(r) <= ?")
+        params.append(float(abs_r_max))
+    if max_abs_r_exclusive is not None:
+        clauses.append("abs(r) < ?")
+        params.append(float(max_abs_r_exclusive))
 
     qualify = ""
     if deduplicate:
@@ -441,10 +462,83 @@ def leaderboard(
         )
     sql = (
         f"SELECT * FROM {TABLE_NAME} WHERE {' AND '.join(clauses)}{qualify} "
-        f"ORDER BY {_SORT_EXPRESSIONS[sort_by]} DESC LIMIT ?"
+        f"ORDER BY {_SORT_EXPRESSIONS[sort_by]} DESC, "
+        "config_hash, domain_a, var_a, domain_b, var_b LIMIT ? OFFSET ?"
     )
-    params.append(limit)
+    params.extend([limit, int(offset)])
     return conn.execute(sql, params).fetchdf()
+
+
+def classified_leaderboard(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    classify: Callable[[pd.DataFrame], Sequence[str]],
+    limit: int = 100,
+    hide_mechanical: bool = False,
+    near_identical_abs_r: float | None = None,
+    batch_size: int | None = None,
+    max_rows_scanned: int = 250_000,
+    **filters,
+) -> tuple[pd.DataFrame, bool]:
+    """`leaderboard`, with each row's `relationship` recomputed by
+    `classify` (a function from a page of rows to one class per row) rather
+    than read as stored.
+
+    A store keeps the relationship class its build's classifier gave each
+    pair, so a store built before the classifier learned a rule shows those
+    pairs as "none". Reclassifying at read time applies the current rules
+    to every store. With hide_mechanical, rows whose class is not "none"
+    are dropped and further pages are read until `limit` rows remain, the
+    rows run out, or `max_rows_scanned` rows have been read; with
+    `near_identical_abs_r` the SQL also skips |r| at or above it, since
+    those rows would be dropped anyway.
+
+    A stored class other than "none" is kept where `classify` finds
+    nothing, so reclassifying never un-hides a pair an earlier build
+    flagged. Returns (board, complete): complete is False only when the
+    scan limit stopped the search before `limit` rows were found."""
+    if not hide_mechanical:
+        board = leaderboard(conn, limit=limit, **filters)
+        board["relationship"] = _merge_relationships(board, classify(board))
+        return board, True
+
+    batch_size = batch_size or max(limit * 4, 1000)
+    kept: list[pd.DataFrame] = []
+    found = 0
+    offset = 0
+    while True:
+        page = leaderboard(
+            conn,
+            limit=batch_size,
+            offset=offset,
+            hide_mechanical=True,
+            max_abs_r_exclusive=near_identical_abs_r,
+            **filters,
+        )
+        if page.empty:
+            break
+        page["relationship"] = _merge_relationships(page, classify(page))
+        page = page[page["relationship"] == "none"]
+        kept.append(page)
+        found += len(page)
+        offset += batch_size
+        if found >= limit:
+            break
+        if offset >= max_rows_scanned:
+            board = pd.concat(kept, ignore_index=True)
+            return board.head(limit).reset_index(drop=True), False
+    if not kept:
+        return leaderboard(conn, limit=0, **filters).assign(relationship=[]), True
+    board = pd.concat(kept, ignore_index=True)
+    return board.head(limit).reset_index(drop=True), True
+
+
+def _merge_relationships(board: pd.DataFrame, classified: Sequence[str]) -> list[str]:
+    stored = board["relationship"] if "relationship" in board else [None] * len(board)
+    return [
+        new if new != "none" or old is None or pd.isna(old) else old
+        for new, old in zip(classified, stored)
+    ]
 
 
 def export_store_to_parquet(

@@ -89,6 +89,44 @@ def load_raw(domain_code: str) -> pd.DataFrame:
     return pd.read_parquet(path)
 
 
+_LABEL_COLUMNS = ["Domain Code", "Element Code", "Element", "Item Code", "Item", "Unit"]
+
+
+def load_variable_labels(domain_code: str) -> pd.DataFrame:
+    """One row per (element_code, item_code) variable in a domain's cache,
+    with its domain_code, element, item and unit labels - the label part of
+    storage.registry.build_variable_registry, read from six dictionary-
+    encoded columns instead of the whole long-format table. A full-catalogue
+    domain such as TCL takes several GB in memory when loaded whole; this
+    read takes a few MB, so pages that only need labels (the Leaderboard,
+    relationship classification) stay light. Missing units come back as
+    None."""
+    import pyarrow.parquet as pq
+
+    path = raw_path(domain_code)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"No cached data for domain {domain_code!r} at {path}. "
+            f"Run `python -m faostat_corr.cli build --domain {domain_code}` first."
+        )
+    table = pq.read_table(path, columns=_LABEL_COLUMNS, read_dictionary=_LABEL_COLUMNS)
+    labels = table.to_pandas().drop_duplicates(["Element Code", "Item Code"])
+    labels = labels.astype(object).where(labels.notna(), None)
+    labels = labels.rename(
+        columns={
+            "Domain Code": "domain_code",
+            "Element Code": "element_code",
+            "Element": "element",
+            "Item Code": "item_code",
+            "Item": "item",
+            "Unit": "unit",
+        }
+    ).reset_index(drop=True)
+    for column in ("domain_code", "element_code", "item_code"):
+        labels[column] = labels[column].astype(str)
+    return labels
+
+
 def load_raw_multi(domain_codes: list[str]) -> pd.DataFrame:
     """Concatenate multiple domains' cached raw data into one long frame.
     variable_id already carries domain_code, so this is all a multi-domain

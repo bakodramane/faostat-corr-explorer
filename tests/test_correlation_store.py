@@ -586,3 +586,110 @@ def test_leaderboard_cross_domain_only_and_sign_filters(tmp_path):
     assert len(negative) == 1 and (negative["r"] < 0).all()
     with pytest.raises(ValueError):
         leaderboard(conn, sign="up")
+
+
+def _graded_store(tmp_path, n_pairs: int = 30) -> duckdb.DuckDBPyConnection:
+    """n_pairs distinct QCL pairs with |r| from 0.99 down in steps of 0.03,
+    alternating sign, plus two exact r = 1.0 pairs - all stored as "none"."""
+    from faostat_corr.storage.correlation_store import open_store, write_topk_block
+
+    conn = open_store(tmp_path / "graded.duckdb")
+    r_values = [round(0.99 - 0.03 * i, 2) * (1 if i % 2 == 0 else -1) for i in range(n_pairs)]
+    block = pd.DataFrame(
+        {
+            "var_a": [("QCL", "5510", str(i)) for i in range(n_pairs)] + [("QCL", "1", "1")] * 2,
+            "var_b": [("QCL", "5510", str(1000 + i)) for i in range(n_pairs)]
+            + [("QCL", "2", "2"), ("QCL", "3", "3")],
+            "r": r_values + [1.0, 1.0],
+            "n": [40] * (n_pairs + 2),
+            "relationship": ["none"] * (n_pairs + 2),
+        }
+    )
+    write_topk_block(
+        conn, block, method="pearson", transform="logdiff", config_hash="graded",
+        exclude_aggregates=True, min_variable_coverage=0.0,
+    )
+    return conn
+
+
+def test_leaderboard_abs_r_range_and_exclusive_maximum(tmp_path):
+    conn = _graded_store(tmp_path)
+    board = leaderboard(conn, abs_r_min=0.7, abs_r_max=0.9, limit=100)
+    assert not board.empty
+    assert board["r"].abs().between(0.7, 0.9).all()
+    assert len(leaderboard(conn, limit=100, max_abs_r_exclusive=1.0)) == 30
+    assert len(leaderboard(conn, limit=100)) == 32
+
+
+def test_leaderboard_offset_pages_never_overlap(tmp_path):
+    conn = _graded_store(tmp_path)
+    full = leaderboard(conn, limit=100)
+    pages = pd.concat(
+        [leaderboard(conn, limit=7, offset=offset) for offset in range(0, 35, 7)],
+        ignore_index=True,
+    )
+    key = ["domain_a", "var_a", "domain_b", "var_b"]
+    assert pages[key].values.tolist() == full[key].values.tolist()
+
+
+def test_classified_leaderboard_reclassifies_and_pages_until_limit(tmp_path):
+    from faostat_corr.storage.correlation_store import classified_leaderboard
+
+    conn = _graded_store(tmp_path)
+
+    def classify(rows):
+        # Flag every pair whose source item code is even.
+        return ["identity" if int(v.split(":")[1]) % 2 == 0 else "none" for v in rows["var_a"]]
+
+    shown, complete = classified_leaderboard(conn, classify=classify, limit=100)
+    assert complete and len(shown) == 32
+    assert set(shown["relationship"]) == {"identity", "none"}
+
+    hidden, complete = classified_leaderboard(
+        conn, classify=classify, limit=10, hide_mechanical=True, batch_size=4,
+        near_identical_abs_r=0.999,
+    )
+    assert complete
+    assert len(hidden) == 10
+    assert (hidden["relationship"] == "none").all()
+    assert (hidden["r"].abs() < 0.999).all()
+    # The ten strongest unflagged pairs, in order.
+    assert list(hidden["r"].abs()) == sorted(hidden["r"].abs(), reverse=True)
+
+    capped, complete = classified_leaderboard(
+        conn, classify=classify, limit=100, hide_mechanical=True, batch_size=4,
+        max_rows_scanned=8,
+    )
+    # The first 8 rows: the two r = 1.0 pairs (source item 1, odd) and six
+    # graded pairs, three of them with an odd source item.
+    assert not complete and len(capped) == 5
+
+    everything_flagged, complete = classified_leaderboard(
+        conn, classify=lambda rows: ["identity"] * len(rows), limit=10, hide_mechanical=True,
+    )
+    assert complete and everything_flagged.empty
+
+
+def test_classified_leaderboard_keeps_a_stored_flag(tmp_path):
+    from faostat_corr.storage.correlation_store import (
+        classified_leaderboard,
+        open_store,
+        write_topk_block,
+    )
+
+    conn = open_store(tmp_path / "tagged.duckdb")
+    block = pd.DataFrame(
+        {
+            "var_a": [("QCL", "5510", "15")],
+            "var_b": [("QV", "152", "15")],
+            "r": [0.8],
+            "n": [40],
+            "relationship": ["derived_domain"],
+        }
+    )
+    write_topk_block(
+        conn, block, method="pearson", transform="logdiff", config_hash="tagged",
+        exclude_aggregates=True, min_variable_coverage=0.0, mechanical="tag",
+    )
+    board, _ = classified_leaderboard(conn, classify=lambda rows: ["none"] * len(rows))
+    assert list(board["relationship"]) == ["derived_domain"]

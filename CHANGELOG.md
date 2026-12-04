@@ -4,6 +4,16 @@ All notable changes to this project are recorded here. Versions follow [Semantic
 
 ## Unreleased
 
+### Changed - pairs related by definition
+
+- **Many more pairs related by definition are flagged.** In the published 60-domain store, about 4,500 distinct pairs had |r| ≥ 0.999 and none was flagged, so the Leaderboard's top rows were all r = ±1 even with "Hide pairs related by definition" ticked. `engine.relationships` now recognises unit, currency and price-basis variants of one series; per-capita, per-area, share and intensity forms; food quantities and their calorie, protein and fat equivalents; livestock and crop emission chains; trade unit-value indices; confidence bounds; population components; supply and utilization accounts; nutrient supplies of one food group; aggregates and their components; crops and their by-products; products estimated from the same animal, milk, grain or oilseed; series split by month or sex; and more derived domains (EK, EMN, GLE, GCE, EI, FBS, TI). Two new classes, `nested_item` and `near_identical` (|r| ≥ 0.999 with no label rule), join `identity`, `same_item` and `derived_domain`. On the published store the label rules alone flag 90% of pairs with |r| between 0.99 and 0.999, and 82% between 0.95 and 0.99.
+- **The Leaderboard applies the current rules to any store.** Rows are classified again when the page loads, so a store built with older rules needs no rebuild for hiding to work; with hiding on, the page reads further rows until it has the requested number of unrelated pairs. Rebuild with `faostat-corr correlate --force` to let informative pairs fill the top-K slots that related pairs took in an `exclude`-mode build.
+- **The Leaderboard reads labels, not whole domains.** Labels and codes now come from six columns of each domain's cache (`storage.cache.load_variable_labels`) instead of the full long-format table, which for TCL alone took several GB of memory.
+
+### Added - Leaderboard
+
+- **|r| range filter.** A sidebar slider keeps only pairs whose absolute correlation lies in a range, for example 0.70 to 0.90, applied in SQL before the row limit (`leaderboard(abs_r_min=..., abs_r_max=...)`). The export's `About` sheet records the range.
+
 ### Added - deployment
 
 - **Data snapshots for hosted dashboards.** `faostat-corr pack-snapshot --out FILE.zip` zips the cache, area registries, manifest and correlation store and writes a SHA-256 file beside it; `faostat-corr fetch-snapshot` downloads (https) or copies such a zip into the data directory, checks the checksum, and extracts only the expected files with path checks, moving `manifest.json` in last. Each dashboard page now fetches the snapshot named by `FAOSTAT_CORR_DATA_URL` (with optional `FAOSTAT_CORR_DATA_SHA256` and `FAOSTAT_CORR_DATA_TOKEN`, read from the environment, `.env` or Streamlit secrets) on first start when the data directory is empty; locally, with no URL set, nothing changes.

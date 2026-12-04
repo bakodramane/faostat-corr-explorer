@@ -177,6 +177,38 @@ def test_mechanical_tag_keeps_identity_pair_and_records_its_class():
     assert maize_row["relationship"] == "none"
 
 
+def test_mechanical_exclude_drops_near_identical_unrelated_pair():
+    """Two variables no label rule links, correlated at |r| >= 0.999: the
+    near-identical rule keeps them out of each other's top-K."""
+    rng = np.random.default_rng(31)
+    n = 200
+    base = rng.normal(size=n)
+    matrix = np.stack(
+        [base, -base + rng.normal(scale=1e-4, size=n), base + rng.normal(scale=1.5, size=n)],
+        axis=1,
+    ).astype(np.float32)
+    maize_area = ("QCL", "5312", "56")
+    registry = _identity_registry()
+    registry.at[0, "variable_id"] = maize_area
+    registry.at[0, "item_code"] = "56"
+    registry.at[0, "item"] = "Maize"
+    lookup = build_relationship_lookup(registry)
+    variables = [maize_area, WHEAT_PRODUCTION, MAIZE_PRODUCTION]
+
+    def _top1(mechanical):
+        blocks = build_topk_blocks(
+            matrix, variables, top_k=1, block_size=3, min_overlap=1,
+            mechanical=mechanical, relationship_lookup=lookup,
+        )
+        result = pd.concat(list(blocks), ignore_index=True)
+        return result[result["var_a"] == WHEAT_PRODUCTION].iloc[0]
+
+    tagged = _top1("tag")
+    assert tagged["var_b"] == maize_area and tagged["relationship"] == "near_identical"
+    excluded = _top1("exclude")
+    assert excluded["var_b"] == MAIZE_PRODUCTION and excluded["relationship"] == "none"
+
+
 def test_no_relationship_lookup_classifies_every_row_as_none():
     """A caller passing no lookup (the default) gets the pre-A4 behaviour
     back exactly, just with an always-"none" relationship column."""

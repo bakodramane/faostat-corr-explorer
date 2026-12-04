@@ -108,7 +108,7 @@ def _topk_for_block(
         relationships: dict[int, str] = {}
         if relationship_lookup is not None:
             relationships = {
-                j: classify_pair(source_variable, variables[j], relationship_lookup)
+                j: classify_pair(source_variable, variables[j], relationship_lookup, r=r_row[j])
                 for j in valid
             }
             if mechanical == "exclude":

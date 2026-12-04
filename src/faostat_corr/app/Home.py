@@ -435,7 +435,8 @@ if target is not None:
     # rather than reading pre-built top-K rows from the store (which
     # `faostat-corr correlate --mechanical` already handles at build time).
     ranked["relationship"] = [
-        classify_pair(target, v, relationship_lookup) for v in ranked["variable_id"]
+        classify_pair(target, v, relationship_lookup, r=r_value)
+        for v, r_value in zip(ranked["variable_id"], ranked["r"])
     ]
     if hide_mechanical:
         ranked = ranked[ranked["relationship"] == "none"].reset_index(drop=True)
@@ -617,7 +618,8 @@ if target is not None:
         "gap_fill_n / gap_fill_share": "Of those, how many/what share this candidate is present for.",
         "gap_fill_recent_share": "The same share over the cache's most recent 5 years.",
         "imputation_score": "|r| x gap_fill_share - a heuristic ranking aid, not a validated score.",
-        "relationship": "Whether this pair is related by definition (identity/same_item/derived_domain/none).",
+        "relationship": "Whether this pair is related by definition "
+        "(identity/same_item/nested_item/derived_domain/near_identical/none).",
         "median_r / iqr_r": (
             f"Median/interquartile range of this pair's own per-country r (countries with >= "
             f"{MIN_COUNTRY_YEARS} shared years); blank beyond the top {TOP_N_CANDIDATES} candidates."

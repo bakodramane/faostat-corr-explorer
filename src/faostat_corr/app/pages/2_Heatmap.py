@@ -284,7 +284,8 @@ pairs_df = (
 )
 relationship_lookup = build_relationship_lookup(registry)
 pairs_df["relationship"] = [
-    classify_pair(a, b, relationship_lookup) for a, b in zip(pairs_df["var_a"], pairs_df["var_b"])
+    classify_pair(a, b, relationship_lookup, r=r_value)
+    for a, b, r_value in zip(pairs_df["var_a"], pairs_df["var_b"], pairs_df["r"])
 ]
 if hide_mechanical:
     pairs_df = pairs_df[pairs_df["relationship"] == "none"]
@@ -342,7 +343,8 @@ config = {
 column_notes = {
     "r": "Pearson or Spearman coefficient (method) under the active transform.",
     "n": "Shared (area, year) cells the coefficient rests on.",
-    "relationship": "Whether this pair is related by definition (identity/same_item/derived_domain/none).",
+    "relationship": "Whether this pair is related by definition "
+        "(identity/same_item/nested_item/derived_domain/near_identical/none).",
     "element_code_a / item_code_a / unit_a": "FAOSTAT codes and unit for the first variable (label_a).",
     "element_code_b / item_code_b / unit_b": "FAOSTAT codes and unit for the second variable (label_b).",
 }

@@ -526,9 +526,11 @@ def main(argv: list[str] | None = None) -> None:
         "--mechanical",
         choices=MECHANICAL_MODES,
         default=DEFAULT_MECHANICAL_MODE,
-        help="How to handle a pair related by construction (yield vs its own "
-        "production and area, the same item across domains, a domain "
-        "derived from another): 'exclude' (default) drops it from top-K "
+        help="How to handle a pair related by construction (two elements of "
+        "one item defined from each other, the same item across domains, an "
+        "aggregate and its component or by-product, a domain derived from "
+        "another, or |r| >= 0.999 - see engine/relationships.py): 'exclude' "
+        "(default) drops it from top-K "
         "entirely, so an informative pair can take its slot instead; 'tag' "
         "keeps it, ranked as normal, with its class recorded in the stored "
         "'relationship' column.",
