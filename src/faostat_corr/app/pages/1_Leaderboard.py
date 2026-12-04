@@ -25,7 +25,7 @@ from faostat_corr.engine.relationships import (
     RELATIONSHIP_DESCRIPTIONS,
     RelationshipLookup,
     build_relationship_lookup,
-    classify_pairs,
+    classify_store_rows,
 )
 from faostat_corr.storage.cache import DEFAULT_DOMAIN, domain_manifest_entry, load_variable_labels
 from faostat_corr.storage.correlation_store import classified_leaderboard, list_configs, open_store
@@ -109,12 +109,6 @@ def _relationship_lookup(domain_codes: tuple[str, ...]) -> RelationshipLookup:
     return build_relationship_lookup(pd.concat(frames, ignore_index=True))
 
 
-def _variable_ids(domains: pd.Series, variables: pd.Series) -> list[tuple[str, str, str]]:
-    return [
-        (domain, *variable.split(":", 1)) for domain, variable in zip(domains, variables)
-    ]
-
-
 @st.cache_data(show_spinner="Querying the correlation store...")
 def _query_leaderboard(
     domain_a, domain_b, config_hash, min_overlap, sort_by, limit, hide_mechanical, deduplicate=True,
@@ -127,12 +121,7 @@ def _query_leaderboard(
     lookup = _relationship_lookup(tuple(_known_domains()))
 
     def _classify(rows: pd.DataFrame) -> list[str]:
-        return classify_pairs(
-            _variable_ids(rows["domain_a"], rows["var_a"]),
-            _variable_ids(rows["domain_b"], rows["var_b"]),
-            lookup,
-            r=rows["r"],
-        )
+        return classify_store_rows(rows, lookup)
 
     abs_r_min, abs_r_max = abs_r_range
     return classified_leaderboard(

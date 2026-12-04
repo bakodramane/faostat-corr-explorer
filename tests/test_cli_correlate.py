@@ -400,3 +400,69 @@ def test_omitted_domain_defaults_to_world_census_of_agriculture(monkeypatch, com
 
     assert DEFAULT_DOMAIN == "WCAD"
     assert captured["domains"] == [DEFAULT_DOMAIN]
+
+
+# --- reclassify -------------------------------------------------------------
+
+
+def _store_old_build(store_path) -> None:
+    """Rows as an older classifier would have stored them: wheat production
+    against wheat area (an identity pair) as "none"; production against an
+    unrelated variable from a domain with no cache, at r = 1.0, as "none";
+    and a pair the older build flagged that the current rules do not."""
+    conn = correlation_store_module.open_store(store_path)
+    block = pd.DataFrame(
+        {
+            "var_a": [("QCL", "5510", "15"), ("QCL", "5510", "15"), ("QCL", "5312", "15")],
+            "var_b": [("QCL", "5312", "15"), ("ZZ", "1", "1"), ("ZZ", "2", "2")],
+            "r": [0.6, 1.0, 0.4],
+            "n": [16, 16, 16],
+            "relationship": ["none", "none", "derived_domain"],
+        }
+    )
+    correlation_store_module.write_topk_block(
+        conn, block, method="pearson", transform="logdiff", config_hash="oldbuild",
+        exclude_aggregates=True, min_variable_coverage=0.0,
+    )
+    conn.close()
+
+
+def _stored_relationships(store_path) -> list[str]:
+    conn = correlation_store_module.open_store(store_path)
+    values = conn.execute(
+        "SELECT relationship FROM correlations ORDER BY var_a DESC, var_b DESC"
+    ).fetchdf()["relationship"].tolist()
+    conn.close()
+    return values
+
+
+def test_reclassify_rewrites_stored_relationships(monkeypatch, tmp_path):
+    store_path = _seed(monkeypatch, tmp_path)
+    _store_old_build(store_path)
+
+    results = cli.reclassify()
+
+    # Ordered: (5510:15, 5312:15), (5510:15, 1:1), (5312:15, 2:2).
+    assert _stored_relationships(store_path) == ["identity", "near_identical", "derived_domain"]
+    before, after = results["oldbuild"]
+    assert before["none"] == 2 and after.get("none", 0) == 0
+    assert after["identity"] == 1 and after["near_identical"] == 1
+
+
+def test_reclassify_dry_run_writes_nothing_and_replace_unflags(monkeypatch, tmp_path):
+    store_path = _seed(monkeypatch, tmp_path)
+    _store_old_build(store_path)
+
+    cli.main(["reclassify", "--dry-run"])
+    assert _stored_relationships(store_path) == ["none", "none", "derived_domain"]
+
+    cli.main(["reclassify", "--config-hash", "oldbuild", "--replace"])
+    assert _stored_relationships(store_path) == ["identity", "near_identical", "none"]
+
+
+def test_reclassify_unknown_config_exits_with_error(monkeypatch, tmp_path):
+    store_path = _seed(monkeypatch, tmp_path)
+    _store_old_build(store_path)
+    with pytest.raises(SystemExit):
+        cli.main(["reclassify", "--config-hash", "nosuchhash"])
+    assert _stored_relationships(store_path) == ["none", "none", "derived_domain"]

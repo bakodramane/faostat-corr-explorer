@@ -626,6 +626,22 @@ def _classify_labels(
     return "none"
 
 
+def classify_store_rows(rows: pd.DataFrame, lookup: dict[VariableId, dict]) -> list[str]:
+    """classify_pairs over correlation-store rows: the domain_a/var_a,
+    domain_b/var_b ("element_code:item_code") and r columns the store and
+    its leaderboard queries return."""
+
+    def _ids(domains, variables):
+        return [(domain, *variable.split(":", 1)) for domain, variable in zip(domains, variables)]
+
+    return classify_pairs(
+        _ids(rows["domain_a"], rows["var_a"]),
+        _ids(rows["domain_b"], rows["var_b"]),
+        lookup,
+        r=rows["r"],
+    )
+
+
 def classify_pairs(
     variables_a: Iterable[VariableId],
     variables_b: Iterable[VariableId],

@@ -10,6 +10,10 @@ All notable changes to this project are recorded here. Versions follow [Semantic
 - **The Leaderboard applies the current rules to any store.** Rows are classified again when the page loads, so a store built with older rules needs no rebuild for hiding to work; with hiding on, the page reads further rows until it has the requested number of unrelated pairs. Rebuild with `faostat-corr correlate --force` to let informative pairs fill the top-K slots that related pairs took in an `exclude`-mode build.
 - **The Leaderboard reads labels, not whole domains.** Labels and codes now come from six columns of each domain's cache (`storage.cache.load_variable_labels`) instead of the full long-format table, which for TCL alone took several GB of memory.
 
+### Added - CLI
+
+- **`faostat-corr reclassify`** applies the current relationship rules to the pairs already in the correlation store, without recomputing correlations, so the stored `relationship` column, `export-store` output and snapshots carry the current classes. Options: `--config-hash` (one configuration), `--dry-run` (report class counts before and after, write nothing) and `--replace` (also un-flag pairs the current rules no longer flag; by default stored flags are kept). Only changed rows are written. On the published 60-domain store it takes about 25 seconds and moves about 160,000 rows per full configuration from `none` to a related class.
+
 ### Added - Leaderboard
 
 - **|r| range filter.** A sidebar slider keeps only pairs whose absolute correlation lies in a range, for example 0.70 to 0.90, applied in SQL before the row limit (`leaderboard(abs_r_min=..., abs_r_max=...)`). The export's `About` sheet records the range.

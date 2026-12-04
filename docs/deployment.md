@@ -45,7 +45,7 @@ The hosted dashboard never needs FAOSTAT credentials. It only reads the cache an
 
 ## 3. Pack a snapshot
 
-Stop the dashboard and any `correlate` run first, so the DuckDB store is closed. Then pack everything into one zip file:
+Stop the dashboard and any `correlate` run first, so the DuckDB store is closed. If the store was built with an earlier version of the package, run `faostat-corr reclassify` first, so the snapshot carries the current "related by definition" classes. Then pack everything into one zip file:
 
 ```powershell
 .venv\Scripts\python.exe -m faostat_corr.cli pack-snapshot --out C:\temp\faostat-data-2026-11-30.zip

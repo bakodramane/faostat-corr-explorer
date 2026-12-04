@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+import pandas as pd
+
 from faostat_corr.access.auth import AuthManager
 from faostat_corr.access.catalogue import get_codes
 from faostat_corr.access.fetcher import (
@@ -15,7 +17,11 @@ from faostat_corr.access.fetcher import (
     fetch_domain,
 )
 from faostat_corr.engine.correlate import DEFAULT_MIN_OVERLAP
-from faostat_corr.engine.relationships import build_relationship_lookup
+from faostat_corr.engine.relationships import (
+    RelationshipLookup,
+    build_relationship_lookup,
+    classify_store_rows,
+)
 from faostat_corr.engine.threads import limit_blas_threads
 from faostat_corr.engine.topk import (
     DEFAULT_BLOCK_SIZE,
@@ -30,6 +36,7 @@ from faostat_corr.storage.cache import (
     data_dir_sync_warning,
     domain_manifest_entry,
     is_domain_stale,
+    load_variable_labels,
     save_area_registry,
     save_raw,
 )
@@ -37,13 +44,16 @@ from faostat_corr.storage.correlation_store import (
     CORR_STORE_PATH,
     clear_config,
     compute_config_hash,
+    config_domains,
     export_store_to_parquet,
     get_config_data_vintage,
     has_config,
+    list_configs,
     open_store,
+    reclassify_config,
     write_topk_block,
 )
-from faostat_corr.storage.registry import build_area_registry
+from faostat_corr.storage.registry import build_area_registry, build_variable_labels
 from faostat_corr.storage.snapshot import (
     SNAPSHOT_SHA256_ENV_VAR,
     SNAPSHOT_TOKEN_ENV_VAR,
@@ -380,6 +390,73 @@ def export_store(out: str, config_hash: str | None = None) -> None:
     logger.info("Wrote %d correlation row(s) to %s%s", count, out, suffix)
 
 
+def build_label_lookup(domains: list[str]) -> RelationshipLookup:
+    """A relationship lookup over `domains`, from the label columns of each
+    domain's cache. A domain with no cache is skipped with a warning; its
+    pairs can then only be flagged by the near-identical rule."""
+    frames = []
+    for domain in domains:
+        try:
+            frames.append(build_variable_labels(load_variable_labels(domain)))
+        except FileNotFoundError:
+            logger.warning(
+                "No cache for domain %s: its pairs are checked by |r| only. "
+                "Run `faostat-corr build --domain %s` to check them by label too.",
+                domain,
+                domain,
+            )
+    columns = ["variable_id", "domain_code", "item_code", "item", "element"]
+    registry = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=columns)
+    return build_relationship_lookup(registry[columns])
+
+
+def reclassify(
+    config_hash: str | None = None, replace: bool = False, dry_run: bool = False
+) -> dict[str, tuple[pd.Series, pd.Series]]:
+    """Apply the current relationship rules (engine.relationships) to the
+    pairs already in the correlation store, without recomputing any
+    correlation: each configuration's `relationship` column is rewritten
+    from the labels of the domains it was built from. Exports and any
+    query of the store then carry the current classes.
+
+    This relabels stored pairs only. In an `--mechanical exclude` build,
+    pairs the older rules missed still occupy top-K slots that informative
+    pairs would otherwise fill; only `correlate --force` refills them.
+    Returns {config_hash: (class counts before, class counts after)}."""
+    conn = open_store()
+    configs = list_configs(conn)["config_hash"].tolist()
+    if config_hash is not None:
+        if config_hash not in configs:
+            raise ValueError(f"No configuration {config_hash!r} in {CORR_STORE_PATH}.")
+        configs = [config_hash]
+    results = {}
+    for current in configs:
+        domains = config_domains(conn, current)
+        lookup = build_label_lookup(domains)
+        before, after = reclassify_config(
+            conn,
+            current,
+            lambda rows: classify_store_rows(rows, lookup),
+            replace=replace,
+            dry_run=dry_run,
+        )
+        results[current] = (before, after)
+        logger.info(
+            "%s %s (%d domains): %s",
+            "Would reclassify" if dry_run else "Reclassified",
+            current,
+            len(domains),
+            ", ".join(
+                f"{name} {int(before.get(name, 0)):,} -> {int(after.get(name, 0)):,}"
+                for name in sorted(set(before.index) | set(after.index))
+            ),
+        )
+    conn.close()
+    if not configs:
+        logger.info("The correlation store at %s holds no configurations.", CORR_STORE_PATH)
+    return results
+
+
 def pack_snapshot_command(out: str) -> None:
     """Zip the cache and correlation store for a hosted dashboard
     (docs/deployment.md)."""
@@ -603,6 +680,28 @@ def main(argv: list[str] | None = None) -> None:
         help="Export only this configuration's rows (default: the whole store).",
     )
 
+    reclassify_parser = subparsers.add_parser(
+        "reclassify",
+        help="Apply the current 'related by definition' rules to the pairs already in the "
+        "correlation store, without recomputing correlations. Stop the dashboard first.",
+    )
+    reclassify_parser.add_argument(
+        "--config-hash",
+        default=None,
+        help="Reclassify only this configuration (default: every configuration in the store).",
+    )
+    reclassify_parser.add_argument(
+        "--replace",
+        action="store_true",
+        help="Write the current rules' answer as is, even where it un-flags a pair the store "
+        "recorded as related (default: keep stored flags).",
+    )
+    reclassify_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report the class counts before and after without writing anything.",
+    )
+
     pack_parser = subparsers.add_parser(
         "pack-snapshot",
         help="Zip the cache and correlation store into one file for a hosted dashboard "
@@ -675,6 +774,12 @@ def main(argv: list[str] | None = None) -> None:
         )
     elif args.command == "export-store":
         export_store(out=args.out, config_hash=args.config_hash)
+    elif args.command == "reclassify":
+        try:
+            reclassify(config_hash=args.config_hash, replace=args.replace, dry_run=args.dry_run)
+        except ValueError as exc:
+            logger.error("%s", exc)
+            raise SystemExit(1) from exc
     elif args.command in ("pack-snapshot", "fetch-snapshot"):
         try:
             if args.command == "pack-snapshot":

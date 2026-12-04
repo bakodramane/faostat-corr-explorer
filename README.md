@@ -40,6 +40,7 @@ The application authenticates with the user's own Developer Portal account, cach
 - A transform robustness check for any selected pair: its r under every transform (plus exact Spearman) side by side, with a plain-English note when a correlation looks like a trend or scale artefact.
 - Post-ranking filters: candidate domain, search, sign, FDR-significant only, and minimum gap fill or official share on the explorer; cross-domain-only, sign and search on the leaderboard.
 - A candidate lag selector (0–3 years) in the explorer, for a predictor that might lead the target rather than move with it in the same year. The lag applies throughout the page: ranking, gap coverage, official share, per-country spread, the backtest and the pair inspector.
+- `faostat-corr reclassify` applies the current "related by definition" rules to the pairs already in the correlation store, without recomputing any correlation.
 - `faostat-corr export-store` writes the correlation store to parquet for analysis outside the app; `docs/r_example.R` reads it from R.
 - Resilient data access: item-chunked API retrieval with a bulk-download fallback, a cache manifest, incremental refresh, and offline operation.
 - Observation-flag filtering: FAOSTAT's own per-cell provenance flag (official, estimated, forecast, imputed, and others) can narrow a build or the live explorer to `official_only` or `exclude_estimated`, so a correlation that is substantially carried by FAO's own estimation rule (rather than genuine co-movement) can be checked directly. The explorer's ranked list also shows `official_share`, the share of each candidate's raw-level overlap with the target that is flagged official on both sides.
@@ -169,6 +170,15 @@ To build both in one run across the catalogue, see [Build the full FAOSTAT cache
 
 `--config-hash HASH` narrows the export to one build configuration; without it, the export can hold several at once (the same store can carry, say, both an aggregates-included and an aggregates-excluded build).
 
+**Reclassify the store** after upgrading, so the stored `relationship` column (and every export of it) uses the current "related by definition" rules, without recomputing any correlation. Stop the dashboard first:
+
+```powershell
+.venv\Scripts\python.exe -m faostat_corr.cli reclassify --dry-run
+.venv\Scripts\python.exe -m faostat_corr.cli reclassify
+```
+
+`--dry-run` reports each configuration's class counts before and after without writing. `--config-hash HASH` limits it to one configuration. By default a pair the store already flagged stays flagged; `--replace` writes the current rules' answer as is. On the 60-domain store this takes about 25 seconds. It relabels stored pairs only: in a default `--mechanical exclude` build, the pairs the older rules missed still fill top-K slots, which only `correlate --force` gives to informative pairs.
+
 **Launch the dashboard:**
 
 ```powershell
@@ -222,7 +232,7 @@ faostat-corr-explorer/
 │   │   └── pages/
 │   │       ├── 1_Leaderboard.py
 │   │       └── 2_Heatmap.py
-│   └── cli.py       # build, correlate, refresh, export-store, pack/fetch-snapshot
+│   └── cli.py       # build, correlate, refresh, reclassify, export-store, pack/fetch-snapshot
 ├── tests/
 ├── scripts/         # verify_all.py and per-milestone verification scripts,
 │                    # make_demo_data.py (synthetic cache for docs/figures)

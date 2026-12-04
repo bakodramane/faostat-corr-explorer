@@ -533,6 +533,59 @@ def classified_leaderboard(
     return board.head(limit).reset_index(drop=True), True
 
 
+def reclassify_config(
+    conn: duckdb.DuckDBPyConnection,
+    config_hash: str,
+    classify: Callable[[pd.DataFrame], Sequence[str]],
+    *,
+    replace: bool = False,
+    dry_run: bool = False,
+) -> tuple[pd.Series, pd.Series]:
+    """Rewrite the stored `relationship` column of one configuration's rows
+    with `classify` (a function from rows to one class per row), so the
+    store itself - and every export or query reading it - carries the
+    current classification, not only the pages that classify on load.
+
+    By default a stored class other than "none" is kept where `classify`
+    finds nothing, as classified_leaderboard does, so reclassifying never
+    un-flags a pair; `replace` writes `classify`'s answer as is. Only rows
+    whose class changes are written. With `dry_run` nothing is written.
+    Returns the class counts (before, after) for the configuration."""
+    rows = conn.execute(
+        f"SELECT rowid AS row_id, domain_a, var_a, domain_b, var_b, r, relationship "
+        f"FROM {TABLE_NAME} WHERE config_hash = ?",
+        [config_hash],
+    ).fetchdf()
+    before = rows["relationship"].fillna("(unset)").value_counts()
+    classified = list(classify(rows)) if len(rows) else []
+    new = classified if replace else _merge_relationships(rows, classified)
+    rows["new_relationship"] = new
+    after = rows["new_relationship"].fillna("(unset)").value_counts()
+    changed = rows.loc[
+        rows["new_relationship"].ne(rows["relationship"]) | rows["relationship"].isna(),
+        ["row_id", "new_relationship"],
+    ]
+    if not dry_run and not changed.empty:
+        conn.register("_reclassified", changed)
+        try:
+            conn.execute(
+                f"UPDATE {TABLE_NAME} SET relationship = _reclassified.new_relationship "
+                f"FROM _reclassified WHERE {TABLE_NAME}.rowid = _reclassified.row_id"
+            )
+        finally:
+            conn.unregister("_reclassified")
+    return before, after
+
+
+def config_domains(conn: duckdb.DuckDBPyConnection, config_hash: str) -> list[str]:
+    """The domains a configuration's stored pairs come from, sorted."""
+    return conn.execute(
+        f"SELECT domain FROM (SELECT domain_a AS domain FROM {TABLE_NAME} WHERE config_hash = ? "
+        f"UNION SELECT domain_b FROM {TABLE_NAME} WHERE config_hash = ?) ORDER BY domain",
+        [config_hash, config_hash],
+    ).fetchdf()["domain"].tolist()
+
+
 def _merge_relationships(board: pd.DataFrame, classified: Sequence[str]) -> list[str]:
     stored = board["relationship"] if "relationship" in board else [None] * len(board)
     return [
