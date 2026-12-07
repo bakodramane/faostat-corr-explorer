@@ -177,3 +177,14 @@ def test_cli_pack_and_fetch(tmp_path, monkeypatch):
     monkeypatch.delenv(snapshot.SNAPSHOT_URL_ENV_VAR, raising=False)
     with pytest.raises(SystemExit):
         cli.main(["fetch-snapshot"])
+
+
+def test_downloads_verify_certificates_against_the_system_trust_store():
+    import ssl
+
+    import truststore
+
+    context = snapshot._ssl_context()
+    assert isinstance(context, truststore.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True

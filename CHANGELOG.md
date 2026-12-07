@@ -7,6 +7,7 @@ All notable changes to this project are recorded here. Versions follow [Semantic
 ### Added - deployment
 
 - **Data snapshots for hosted dashboards.** `faostat-corr pack-snapshot --out FILE.zip` zips the cache, area registries, manifest and correlation store and writes a SHA-256 file beside it; `faostat-corr fetch-snapshot` downloads (https) or copies such a zip into the data directory, checks the checksum, and extracts only the expected files with path checks, moving `manifest.json` in last. Each dashboard page now fetches the snapshot named by `FAOSTAT_CORR_DATA_URL` (with optional `FAOSTAT_CORR_DATA_SHA256` and `FAOSTAT_CORR_DATA_TOKEN`, read from the environment, `.env` or Streamlit secrets) on first start when the data directory is empty; locally, with no URL set, nothing changes.
+- **Snapshot downloads use the system trust store.** `fetch-snapshot` and the dashboard's first-start download verify https certificates with the operating system's certificate store (new dependency: `truststore`, MIT), so they work behind networks that inspect HTTPS, where Python's bundled CA list failed with `CERTIFICATE_VERIFY_FAILED`. Verification stays on.
 - **Hosting files.** `requirements.txt` for Streamlit Community Cloud, a `Dockerfile` and `.dockerignore` for any Docker host, and `deploy/huggingface/` (Dockerfile and Space card) for a Hugging Face Docker Space.
 - **`docs/deployment.md`**, a step-by-step guide to building, packing, publishing, hosting, updating and sharing the dashboard.
 

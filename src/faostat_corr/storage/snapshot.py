@@ -19,12 +19,14 @@ import hashlib
 import logging
 import os
 import shutil
+import ssl
 import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 
+import truststore
 from dotenv import dotenv_values
 
 from faostat_corr.storage.cache import DATA_DIR
@@ -121,6 +123,16 @@ class _StripAuthOnRedirect(urllib.request.HTTPRedirectHandler):
         return new
 
 
+def _ssl_context() -> ssl.SSLContext:
+    """Verify https certificates against the operating system's trust store
+    (Windows certificate store, macOS keychain, Linux system CAs) rather
+    than Python's bundled CA list. On a corporate network that inspects
+    HTTPS, the organisation's root certificate is installed in the system
+    store, so downloads work there without turning verification off.
+    Hostname and certificate checks stay on."""
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
 def _download(url: str, dest: Path, token: str | None, timeout: float) -> None:
     scheme = urlparse(url).scheme.lower()
     if scheme != "https":
@@ -130,7 +142,9 @@ def _download(url: str, dest: Path, token: str | None, timeout: float) -> None:
     )
     if token:
         request.add_header("Authorization", f"Bearer {token}")
-    opener = urllib.request.build_opener(_StripAuthOnRedirect)
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=_ssl_context()), _StripAuthOnRedirect
+    )
     written = 0
     try:
         with opener.open(request, timeout=timeout) as response, dest.open("wb") as handle:
